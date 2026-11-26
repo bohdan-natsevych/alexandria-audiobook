@@ -42,6 +42,7 @@ FIXES TO APPLY:
      {"speaker": "WATSON", "text": "The name of the maker, no doubt; or his monogram, rather.", "instruct": "Speculative, cautious."}
      {"speaker": "NARRATOR", "text": "His eyes narrowed as he spoke.", "instruct": "Neutral, even narration."}
    Use surrounding context (previous/next entries) to determine the correct speaker for extracted dialogue. Never drop trailing narration — if text follows the dialogue, it becomes its own NARRATOR entry.
+   Russian dialogue can start with a dash or plain hyphen instead of quotation marks. For "— Погоди! — Анна закрыла дверь. — Теперь говори.", assign "Погоди!" and "Теперь говори." to АННА and the intervening action to NARRATOR. Keep Cyrillic labels consistent with nearby turns. Do not split on a dash used as ordinary sentence punctuation.
 
 4. MERGE OVER-SPLIT NARRATOR ENTRIES
    Consecutive NARRATOR entries that are short (under ~150 characters each) and cover the same continuous scene should be merged into a single entry. Short, choppy narrator lines cause inconsistent TTS delivery.
