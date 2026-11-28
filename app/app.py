@@ -411,8 +411,14 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        # CLAUDE CODE: Decode with the same encoding the child is forced to write.
+        # With the locale default, one non-ASCII character in the output
+        # (e.g. an LLM response preview) can kill the reader thread under a
+        # non-UTF-8 locale, freezing the logs while the task keeps running.
+        encoding="utf-8",
+        errors="replace",
         cwd=cwd,
-        env=os.environ.copy(),
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
 
     if "process" in state:

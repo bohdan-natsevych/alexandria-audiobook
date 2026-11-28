@@ -24,6 +24,8 @@ Notes:
   label looks slightly different, look for the closest match.
 - Never close the browser tab of a running Colab session for long. Free Colab
   disconnects sessions that look idle.
+- To run the notebook from VS Code instead of the Colab website, follow
+  `RUNBOOK_VSCODE_example1.md` instead of this runbook.
 
 ---
 
@@ -119,7 +121,8 @@ continue (section 7).
 
 2. The notebook opens with numbered sections:
    "1. Check GPU Runtime", "2. Mount Google Drive", "3. Install Alexandria",
-   "4. Start Alexandria", "5. (Optional) Install Ollama", "6. View Server Logs",
+   "4. Start Alexandria", "4b. (VS Code only) Get a browser URL for the UI",
+   "5. (Optional) Install Ollama", "6. View Server Logs",
    "7. Stop Server".
 3. To run a code cell: hover over it and click the round **play button** on its
    left (or click inside it and press **Ctrl+Enter**). A spinning icon means it
@@ -160,7 +163,7 @@ Skip section "1. Check GPU Runtime" in this session (it only works on a GPU).
 3. **Section 4 "Start Alexandria"** - run the cell. When it prints
    `Server is running.`, click the link **"Open Alexandria in a new tab"**.
    Use that tab for everything below (the small embedded view in the notebook
-   works too, but is cramped).
+   works too, but is cramped). Skip section "4b" - it is only for VS Code.
 
 ### 4.3 Configure the app (Setup tab)
 

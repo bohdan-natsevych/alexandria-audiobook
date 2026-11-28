@@ -2614,9 +2614,14 @@
         // --- Polling Logic ---
         async function pollLogs(taskName, elementId) {
             const el = document.getElementById(elementId);
+            // CLAUDE CODE: Long LLM tasks run for hours behind proxies (e.g. Colab) that
+            // drop single requests, so only give up after a sustained outage.
+            const maxConsecutiveErrors = 60;
+            let consecutiveErrors = 0;
             const interval = setInterval(async () => {
                 try {
                     const status = await API.get(`/api/status/${taskName}`);
+                    consecutiveErrors = 0;
                     el.innerText = status.logs.join('\n');
                     el.scrollTop = el.scrollHeight;
 
@@ -2641,8 +2646,11 @@
                         }
                     }
                 } catch (e) {
-                    console.error("Poll error", e);
-                    clearInterval(interval);
+                    consecutiveErrors++;
+                    console.error(`Poll error (${consecutiveErrors}/${maxConsecutiveErrors})`, e);
+                    if (consecutiveErrors >= maxConsecutiveErrors) {
+                        clearInterval(interval);
+                    }
                 }
             }, 1000);
         }
