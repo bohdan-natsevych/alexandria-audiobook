@@ -79,7 +79,8 @@
                 </ul>
                 <ul class="navbar-nav ms-auto align-items-center">
                     <li class="nav-item small d-flex align-items-center" title="System Status">
-                        <span id="sys-gpu" class="text-light d-flex align-items-center me-3"><i class="fas fa-microchip me-1 text-secondary"></i><span id="sys-gpu-val" style="font-family: monospace;">N/A</span></span>
+                        <span id="sys-gpu" class="text-light d-flex align-items-center me-3" title="GPU memory used by all programs, including the LLM server"><i class="fas fa-microchip me-1 text-secondary"></i><span id="sys-gpu-val" style="font-family: monospace;">N/A</span></span>
+                        <span id="sys-ram" class="text-light d-flex align-items-center me-3" title="System RAM used by all programs, including the LLM server"><i class="fas fa-memory me-1 text-secondary"></i><span id="sys-ram-val" style="font-family: monospace;">N/A</span></span>
                         <span id="sys-disk" class="text-light d-flex align-items-center"><i class="fas fa-hdd me-1 text-secondary"></i><span id="sys-disk-val" style="font-family: monospace;">N/A</span></span>
                     </li>
                 </ul>
@@ -100,7 +101,7 @@
                         <h5 class="mb-3">LLM Settings (Script Generation)</h5>
                         <div class="mb-3">
                             <label class="form-label">Base URL</label>
-                            <input type="text" class="form-control" id="llm-url" placeholder="http://localhost:1234/v1">
+                            <input type="text" class="form-control" id="llm-url" value="http://127.0.0.1:8080/v1" placeholder="http://localhost:1234/v1">
                             <div class="form-text">URL for your OpenAI-compatible server (LM Studio, Ollama, etc.)</div>
                         </div>
                         <div class="mb-3">
@@ -109,7 +110,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Model Name</label>
-                            <input type="text" class="form-control" id="llm-model" placeholder="local-model">
+                            <input type="text" class="form-control" id="llm-model" value="qwen3.6-35b-a3b" placeholder="local-model">
                         </div>
 
                         <h5 class="mb-3 mt-4">TTS Settings (Voice Generation)</h5>
@@ -118,7 +119,7 @@
                                 <label class="form-label">TTS Mode</label>
                                 <select class="form-select" id="tts-mode" onchange="toggleTTSMode()">
                                     <option value="external">External Server</option>
-                                    <option value="local">Local Model</option>
+                                    <option value="local" selected>Local Model</option>
                                 </select>
                                 <div class="form-text">Local loads model in-process; External connects to a Gradio TTS server</div>
                             </div>
@@ -141,7 +142,7 @@
                                 <label class="form-label">TTS Language</label>
                                 <select class="form-select" id="tts-language">
                                     <option value="Auto">Auto (detect)</option>
-                                    <option value="English" selected>English</option>
+                                    <option value="English">English</option>
                                     <option value="Chinese">Chinese</option>
                                     <option value="French">French</option>
                                     <option value="German">German</option>
@@ -149,14 +150,14 @@
                                     <option value="Japanese">Japanese</option>
                                     <option value="Korean">Korean</option>
                                     <option value="Portuguese">Portuguese</option>
-                                    <option value="Russian">Russian</option>
+                                    <option value="Russian" selected>Russian</option>
                                     <option value="Spanish">Spanish</option>
                                 </select>
                                 <div class="form-text">Language for audio synthesis only. To generate scripts in another language, edit the prompts under Prompt Settings (Advanced).</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Parallel Workers</label>
-                                <input type="number" class="form-control" id="parallel-workers" value="2" min="1">
+                                <input type="number" class="form-control" id="parallel-workers" value="16" min="1">
                                 <div class="form-text">Concurrent TTS requests</div>
                             </div>
                             <div class="col-md-2">
@@ -199,7 +200,7 @@
                             </div>
                             <div class="col-md-2" id="sub-batch-max-items-group">
                                 <label class="form-label">Max Items/Batch</label>
-                                <input type="number" class="form-control" id="sub-batch-max-items" value="0" min="0" step="1">
+                                <input type="number" class="form-control" id="sub-batch-max-items" value="12" min="0" step="1">
                                 <div class="form-text">Hard cap on sequences per sub-batch (0 = auto from VRAM estimate)</div>
                             </div>
                         </div>
@@ -231,7 +232,7 @@
                                 </div>
                                 <div class="col-md-6">
                                     <label class="form-label">Max Tokens (response)</label>
-                                    <input type="number" class="form-control" id="max-tokens" value="4096" min="256">
+                                    <input type="number" class="form-control" id="max-tokens" value="8192" min="256">
                                     <div class="form-text">Maximum tokens for LLM response. Increase if output is being truncated.</div>
                                 </div>
                             </div>
@@ -249,7 +250,7 @@
                                 </div>
                                 <div class="col">
                                     <label class="form-label">Top K</label>
-                                    <input type="number" class="form-control" id="top-k" value="0" min="0" max="200" step="1">
+                                    <input type="number" class="form-control" id="top-k" value="20" min="0" max="200" step="1">
                                     <div class="form-text">Top-K token filtering (0 = disabled)</div>
                                 </div>
                                 <div class="col">
@@ -415,10 +416,10 @@
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
                         <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
                         <div class="form-check form-switch m-0">
-                            <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()">
+                            <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()" checked>
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
                         </div>
-                        <div class="input-group input-group-sm" id="advanced-persona-options" style="width: 135px; display:none;">
+                        <div class="input-group input-group-sm" id="advanced-persona-options" style="width: 135px; display:flex;">
                             <span class="input-group-text">Batch</span>
                             <input class="form-control" id="persona-batch-size" type="number" min="1" max="200" value="40">
                         </div>
@@ -1169,18 +1170,18 @@
 
         async function loadConfig() {
             document.getElementById('chunk-size').value = 3000;
-            document.getElementById('max-tokens').value = 4096;
+            document.getElementById('max-tokens').value = 8192;
 
             try {
                 const config = await API.get('/api/config');
                 document.getElementById('llm-url').value = config.llm.base_url;
                 document.getElementById('llm-key').value = config.llm.api_key;
                 document.getElementById('llm-model').value = config.llm.model_name;
-                document.getElementById('tts-mode').value = config.tts.mode || 'external';
+                document.getElementById('tts-mode').value = config.tts.mode || 'local';
                 document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
                 document.getElementById('tts-device').value = config.tts.device || 'auto';
-                document.getElementById('tts-language').value = config.tts.language || 'English';
-                document.getElementById('parallel-workers').value = config.tts.parallel_workers || 2;
+                document.getElementById('tts-language').value = config.tts.language || 'Russian';
+                document.getElementById('parallel-workers').value = config.tts.parallel_workers || 16;
                 if (config.tts.batch_seed != null) {
                     document.getElementById('batch-seed').value = config.tts.batch_seed;
                 }
@@ -1319,7 +1320,7 @@
                 showToast("Failed to load default prompts from server.", 'error');
             }
             document.getElementById('chunk-size').value = 3000;
-            document.getElementById('max-tokens').value = 4096;
+            document.getElementById('max-tokens').value = 8192;
             document.getElementById('temperature').value = 0.6;
             document.getElementById('top-p').value = 0.8;
             document.getElementById('top-k').value = 0;
@@ -3908,10 +3909,13 @@
                 const diskWrap = document.getElementById('sys-disk');
 
                 if (stats.gpu) {
-                    const used = stats.gpu.reserved_gb.toFixed(1);
-                    const total = stats.gpu.total_gb.toFixed(1);
-                    gpuEl.textContent = `${used}/${total} GB`;
-                    if (stats.gpu.allocated_percent > 90) {
+                    // Whole-GPU usage (all programs, incl. the LLM server) when available
+                    const whole = stats.gpu.device_used_gb != null;
+                    const used = (whole ? stats.gpu.device_used_gb : stats.gpu.reserved_gb).toFixed(1);
+                    const total = (whole ? stats.gpu.device_total_gb : stats.gpu.total_gb).toFixed(1);
+                    const percent = whole ? stats.gpu.device_used_percent : stats.gpu.allocated_percent;
+                    gpuEl.textContent = `GPU ${used}/${total} GB`;
+                    if (percent > 90) {
                         gpuWrap.classList.add('text-danger');
                         gpuWrap.classList.remove('text-light');
                     } else {
@@ -3922,7 +3926,17 @@
                     gpuEl.textContent = 'N/A';
                 }
 
-                diskEl.textContent = `${stats.disk.free_gb} GB`;
+                const ramEl = document.getElementById('sys-ram-val');
+                const ramWrap = document.getElementById('sys-ram');
+                if (stats.ram && ramEl) {
+                    ramEl.textContent = `RAM ${stats.ram.used_gb.toFixed(1)}/${stats.ram.total_gb.toFixed(1)} GB`;
+                    ramWrap.classList.toggle('text-danger', stats.ram.used_percent > 90);
+                    ramWrap.classList.toggle('text-light', stats.ram.used_percent <= 90);
+                } else if (ramEl) {
+                    ramEl.textContent = 'N/A';
+                }
+
+                diskEl.textContent = `${stats.disk.free_gb} GB free`;
                 if (stats.disk.low_space) {
                     diskWrap.classList.add('text-danger');
                     diskWrap.classList.remove('text-light');

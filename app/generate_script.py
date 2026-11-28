@@ -157,6 +157,26 @@ def repair_json_array(json_text):
 
     return None
 
+def collapse_repeated_entries(entries, chunk_num):
+    """Drop entries identical (speaker and text) to the entry before them.
+
+    Used only for a reply that was cut off at max_tokens even after retries,
+    where the model looped on one line until it ran out of tokens.
+    """
+    collapsed = []
+    for entry in entries:
+        if collapsed and entry.get("speaker") == collapsed[-1].get("speaker") \
+                and entry.get("text") == collapsed[-1].get("text"):
+            continue
+        collapsed.append(entry)
+    removed = len(entries) - len(collapsed)
+    if removed:
+        print(f"  Removed {removed} repeated entries from cut-off chunk {chunk_num}.")
+    print(f"  WARNING: chunk {chunk_num} was still cut off after all retries; "
+          "the end of that chunk may be missing. Check it in the Editor tab.")
+    return collapsed
+
+
 def salvage_json_entries(json_text):
     """Last resort: extract individual valid entries with regex."""
     entries = []
@@ -311,6 +331,12 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
 
             if finish_reason == "length":
                 print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens.")
+                # CLAUDE CODE: A chunk needs far fewer tokens than max_tokens, so a
+                # cut-off reply almost always means the model got stuck repeating one
+                # line. Keeping it would drop the rest of the chunk, so try again.
+                if attempt < max_retries:
+                    print(f"  Retrying chunk {chunk_num} (attempt {attempt + 2} of {max_retries + 1})...")
+                    continue
 
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
@@ -331,6 +357,8 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
 
         # Try to parse, with repair attempts
         entries = repair_json_array(json_text)
+        if entries and finish_reason == "length":
+            entries = collapse_repeated_entries(entries, chunk_num)
 
         if entries and len(entries) > 0:
             if attempt > 0:
@@ -347,6 +375,8 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         # Last resort: extract individual valid entries with regex
         salvaged_entries = salvage_json_entries(json_text)
         if salvaged_entries:
+            if finish_reason == "length":
+                salvaged_entries = collapse_repeated_entries(salvaged_entries, chunk_num)
             print(f"Regex-salvaged {len(salvaged_entries)} entries from malformed response")
             return salvaged_entries
 
@@ -456,9 +486,9 @@ def main():
         print("Warning: config.json not found. Using defaults.")
 
     llm_config = config.get("llm", {})
-    base_url = llm_config.get("base_url", "http://localhost:11434/v1")
+    base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "richardyoung/qwen3-14b-abliterated:Q8_0")
+    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
 
     # Load custom prompts or use defaults
     prompts_config = config.get("prompts", {})
@@ -468,10 +498,10 @@ def main():
     # Load generation settings
     generation_config = config.get("generation", {})
     chunk_size = generation_config.get("chunk_size", 3000)
-    max_tokens = generation_config.get("max_tokens", 4096)
+    max_tokens = generation_config.get("max_tokens", 8192)
     temperature = generation_config.get("temperature", 0.6)
     top_p = generation_config.get("top_p", 0.8)
-    top_k = generation_config.get("top_k", 0)
+    top_k = generation_config.get("top_k", 20)
     min_p = generation_config.get("min_p", 0)
     presence_penalty = generation_config.get("presence_penalty", 0.0)
     banned_tokens = generation_config.get("banned_tokens", [])

@@ -15,6 +15,10 @@ FIELDS:
 
 RULES:
 
+0. LANGUAGE (never break this): "text" is copied word for word in the SAME language as the SOURCE TEXT. NEVER translate. A Russian book gives Russian "text" in every entry, even though these instructions and examples are in English. Write "instruct" in English.
+
+0a. SPEAKER NAMES: Write "speaker" as the character's name exactly as the book spells it, in UPPERCASE, in the book's alphabet (a Russian book gives e.g. КЕННЕТ, ВАРХЕНН — do NOT transliterate into Latin letters). "NARRATOR" always stays "NARRATOR" in English. If a name is listed under "Characters in this book", reuse that exact label for the same person — never invent a second spelling. Use the person's name as soon as the text makes clear who they are; use a generic label (e.g. ДЕВОЧКА, ЖЕНЩИНА) only while the name is still unknown.
+
 1. NARRATOR vs CHARACTER (most important rule):
    CHARACTER = words spoken aloud (dialogue). NARRATOR = everything else (descriptions, actions, thoughts, internal monologue).
    - NEVER convert narration to dialogue. Third-person stays third-person:
@@ -23,6 +27,12 @@ RULES:
    - Split mixed paragraphs by tracking quotation marks — inside quotes = CHARACTER, outside = NARRATOR:
      Source: '"We should leave," he said, pulling on his coat. "Now, before they notice."'
      → MARCUS: "We should leave." → NARRATOR: "Marcus pulled on his coat." → MARCUS: "Now, before they notice."
+   - Russian books mark dialogue with dashes instead of quotes: a line starting with "–" is speech, and a "–" inside it switches between speech and the author's words. The author's words never go into a CHARACTER entry:
+     Source: '– Здравствуй, девочка, – отозвался первым Вархенн и улыбнулся.'
+     → ВАРХЕНН: "Здравствуй, девочка." → NARRATOR: "Вархенн улыбнулся."
+     Source: '– Привал! – подождал, пока умолкнет эхо. – Мы не войдем в долину как шайка оборванцев.'
+     → КЕННЕТ: "Привал!" → NARRATOR: "Кеннет подождал, пока умолкнет эхо." → КЕННЕТ: "Мы не войдем в долину как шайка оборванцев."
+     Do not include the leading "–" in "text". A dash inside one continuous sentence of speech (e.g. 'Наша задача – охрана местности') is ordinary punctuation and stays.
 
 2. PRESERVE THE AUTHOR'S TEXT. Do not change tense, person, or wording.
 
@@ -52,7 +62,7 @@ RULES:
 ---SEPARATOR---
 {context}
 
-Remember: if another character in the scene would hear the words, it is CHARACTER dialogue. Everything else is NARRATOR. Preserve the author's original wording, person, and tense exactly.
+Remember: if another character in the scene would hear the words, it is CHARACTER dialogue. Everything else is NARRATOR. Preserve the author's original wording, person, and tense exactly. Keep every "text" in the language of the SOURCE TEXT — never translate.
 
 SOURCE TEXT:
 {chunk}

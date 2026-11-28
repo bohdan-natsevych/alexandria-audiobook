@@ -165,7 +165,53 @@ def get_gpu_stats():
         logger.debug(f"Could not get GPU stats: {e}")
         return None
 
+    # CLAUDE CODE: The values above only count this process (the TTS models).
+    # The LLM runs in a separate server, so also report what the whole GPU uses.
+    device = _gpu_device_memory()
+    if device:
+        stats['device_used_gb'], stats['device_total_gb'] = device
+        stats['device_used_percent'] = device[0] / device[1] * 100 if device[1] else 0
+
     return stats
+
+def _gpu_device_memory():
+    """(used GB, total GB) of GPU 0 across all processes, in GiB like Task Manager.
+
+    Uses nvidia-smi so that polling never creates a CUDA context (which would
+    take ~0.3-0.5 GB of VRAM in this process). Falls back to torch only when
+    this process already has a context.
+    """
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, check=True,
+        ).stdout.strip().splitlines()[0]
+        used_mib, total_mib = (float(x) for x in out.split(","))
+        return used_mib / 1024, total_mib / 1024
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            free, total = torch.cuda.mem_get_info(0)
+            return (total - free) / 1024 ** 3, total / 1024 ** 3
+    except Exception:
+        pass
+    return None
+
+def get_ram_stats():
+    """(used GB, total GB) of system RAM across all processes, in GiB like Task Manager."""
+    try:
+        import psutil
+        mem = psutil.virtual_memory()
+        return {
+            "used_gb": (mem.total - mem.available) / 1024 ** 3,
+            "total_gb": mem.total / 1024 ** 3,
+            "used_percent": mem.percent,
+        }
+    except Exception as e:
+        logger.debug(f"Could not get RAM stats: {e}")
+        return None
 
 def check_disk_space(path, required_gb):
     """Check if disk has enough space. Returns (has_space, free_gb)."""
@@ -185,6 +231,7 @@ async def get_system_stats():
     
     return {
         "gpu": gpu,
+        "ram": get_ram_stats(),
         "disk": {
             "free_gb": round(free_gb, 2),
             "low_space": not has_space
@@ -201,24 +248,24 @@ class TTSConfig(BaseModel):
     mode: str = "local"  # "local" or "external"
     url: str = "http://127.0.0.1:7860"  # external mode only
     device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
-    language: str = "English"  # TTS language
-    parallel_workers: int = 2  # concurrent TTS workers
+    language: str = "Russian"  # TTS language (Russian = ESpeech engine)
+    parallel_workers: int = 16  # concurrent TTS workers
     batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
     sub_batch_enabled: bool = True  # split batch by text length to reduce padding waste
     sub_batch_min_size: int = 4  # minimum chunks per sub-batch before allowing a split
     sub_batch_ratio: float = 5.0  # max longest/shortest length ratio before splitting
-    sub_batch_max_items: int = 0  # hard cap on sequences per sub-batch (0 = auto from VRAM estimate)
+    sub_batch_max_items: int = 12  # hard cap on sequences per sub-batch (0 = auto from VRAM estimate; 12 fits a 12 GB GPU)
     batch_group_by_type: bool = False  # group chunks by voice type for efficient batching
     pause_between_speakers_ms: int = 500  # silence (ms) between different speakers during merge
     pause_same_speaker_ms: int = 250  # silence (ms) when same speaker continues during merge
 
 class GenerationConfig(BaseModel):
     chunk_size: int = 3000
-    max_tokens: int = 4096
+    max_tokens: int = 8192  # must stay below the llama-server context (16384)
     temperature: float = 0.6
     top_p: float = 0.8
-    top_k: int = 0
+    top_k: int = 20
     min_p: float = 0
     presence_penalty: float = 0.0
     banned_tokens: List[str] = []
@@ -477,14 +524,30 @@ async def read_favicon():
 async def get_config():
     default_config = {
         "llm": {
-            "base_url": "http://localhost:11434/v1",
+            "base_url": "http://127.0.0.1:8080/v1",
             "api_key": "local",
-            "model_name": "richardyoung/qwen3-14b-abliterated:Q8_0"
+            "model_name": "qwen3.6-35b-a3b"
         },
         "tts": {
             "mode": "local",
             "url": "http://127.0.0.1:7860",
-            "device": "auto"
+            "device": "auto",
+            "language": "Russian",
+            "parallel_workers": 16,
+            "compile_codec": False,
+            "sub_batch_enabled": True,
+            "sub_batch_min_size": 4,
+            "sub_batch_ratio": 5,
+            "sub_batch_max_items": 12
+        },
+        "generation": {
+            "chunk_size": 3000,
+            "max_tokens": 8192,
+            "temperature": 0.6,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0,
+            "presence_penalty": 0.0
         },
         "prompts": {
             "system_prompt": "",
@@ -1153,12 +1216,12 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
     # Load worker count from config
-    workers = 2
+    workers = 16
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-                workers = max(1, cfg.get("tts", {}).get("parallel_workers", 2))
+                workers = max(1, cfg.get("tts", {}).get("parallel_workers", 16))
         except (json.JSONDecodeError, ValueError):
             pass
 
@@ -1213,7 +1276,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 
     # Load batch_seed and batch_size from config
     batch_seed = -1
-    batch_size = 4
+    batch_size = 16
     batch_group_by_type = False
     if os.path.exists(CONFIG_PATH):
         try:
@@ -1223,7 +1286,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                 seed_val = tts_cfg.get("batch_seed")
                 if seed_val is not None and seed_val != "":
                     batch_seed = int(seed_val)
-                batch_size = max(1, tts_cfg.get("parallel_workers", 4))
+                batch_size = max(1, tts_cfg.get("parallel_workers", 16))
                 batch_group_by_type = tts_cfg.get("batch_group_by_type", False)
         except (json.JSONDecodeError, ValueError):
             pass

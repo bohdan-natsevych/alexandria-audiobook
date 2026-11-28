@@ -112,7 +112,7 @@ class TTSEngine:
         self._sub_batch_enabled = tts_config.get("sub_batch_enabled", True)
         self._sub_batch_min_size = max(1, tts_config.get("sub_batch_min_size", 4))
         self._sub_batch_ratio = max(1.0, float(tts_config.get("sub_batch_ratio", 5)))
-        self._sub_batch_max_items = int(tts_config.get("sub_batch_max_items", 0))  # 0 = auto
+        self._sub_batch_max_items = int(tts_config.get("sub_batch_max_items", 12))  # 0 = auto; 12 fits a 12 GB GPU
 
         # Lazy-loaded backends (guarded by _model_lock to prevent concurrent loads)
         self._model_lock = threading.Lock()

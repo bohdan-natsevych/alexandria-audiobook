@@ -9,6 +9,8 @@ CRITICAL RULES — NEVER VIOLATE THESE:
 - NEVER drop text. When you split or restructure an entry, every sentence from the original MUST appear in exactly one output entry. The combined text of all output entries must account for ALL text from all input entries. Dropping even a single sentence is a critical failure.
 - NEVER change the author's wording, tense, person, or phrasing. If the source text says "I did so", keep "I did so" — do NOT rewrite it as "Watson did so" or any other form.
 - NEVER change punctuation — dashes (--), ellipses (...), quotes, or any other punctuation must stay exactly as they appear.
+- NEVER translate. Keep every "text" in the language it is written in (Russian stays Russian), even though these instructions and examples are in English. Keep "speaker" labels in the alphabet they are written in (a Russian script uses labels like КЕННЕТ; never transliterate them), keep "NARRATOR" as "NARRATOR", and write "instruct" in English.
+- Russian dialogue is marked with dashes: in '– Здравствуй, девочка, – отозвался Вархенн и улыбнулся.' only "Здравствуй, девочка." is speech; the words after the second dash are the author's and belong to NARRATOR (fixes 1 and 2 below apply).
 - NEVER split a CHARACTER entry into multiple entries of the SAME speaker. If Holmes says three sentences in a row with no narration or attribution tag between them, that is ONE entry — not three. Only split when there is an attribution tag (like "said he") or narration embedded between separate quoted sentences that needs to be extracted. Splitting at sentence boundaries within a single continuous speech is WRONG.
 
 FIXES TO APPLY:
@@ -77,7 +79,7 @@ FIXES TO APPLY:
 ---SEPARATOR---
 {context}
 
-Review the following batch of audiobook script entries. Fix any issues matching the 5 categories in your instructions. Return the corrected JSON array with ALL entries (both fixed and unchanged). Remember: NEVER change wording, person, tense, or punctuation. Every output entry MUST have all three fields (speaker, text, instruct). NEVER drop text — every sentence from the input must appear in exactly one output entry.
+Review the following batch of audiobook script entries. Fix any issues matching the 5 categories in your instructions. Return the corrected JSON array with ALL entries (both fixed and unchanged). Remember: NEVER change wording, person, tense, or punctuation. Every output entry MUST have all three fields (speaker, text, instruct). NEVER drop text — every sentence from the input must appear in exactly one output entry. NEVER translate — keep each "text" in its original language.
 
 SCRIPT ENTRIES TO REVIEW:
 {batch}

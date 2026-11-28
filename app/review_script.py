@@ -327,9 +327,9 @@ def main():
         print("Warning: config.json not found. Using defaults.")
 
     llm_config = config.get("llm", {})
-    base_url = llm_config.get("base_url", "http://localhost:11434/v1")
+    base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "local-model")
+    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
 
     # Load custom review prompts or use defaults from review_prompts.txt
     prompts_config = config.get("prompts", {})
@@ -338,10 +338,10 @@ def main():
 
     generation_config = config.get("generation", {})
     batch_size = generation_config.get("review_batch_size", 25)
-    max_tokens = generation_config.get("max_tokens", 8000)
+    max_tokens = generation_config.get("max_tokens", 8192)
     temperature = generation_config.get("temperature", 0.4)
     top_p = generation_config.get("top_p", 0.8)
-    top_k = generation_config.get("top_k", 0)
+    top_k = generation_config.get("top_k", 20)
     min_p = generation_config.get("min_p", 0)
     presence_penalty = generation_config.get("presence_penalty", 0.0)
     banned_tokens = generation_config.get("banned_tokens", [])

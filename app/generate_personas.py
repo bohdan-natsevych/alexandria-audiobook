@@ -891,9 +891,9 @@ def main():
             print(f"Warning: Failed to load app/config.json: {e}")
 
     llm_cfg = config.get("llm", {})
-    base_url = llm_cfg.get("base_url", "http://localhost:11434/v1")
+    base_url = llm_cfg.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_cfg.get("api_key", "local")
-    model_name = llm_cfg.get("model_name", "richardyoung/qwen3-14b-abliterated:Q8_0")
+    model_name = llm_cfg.get("model_name", "qwen3.6-35b-a3b")
 
     client = OpenAI(base_url=base_url, api_key=api_key)
 
@@ -930,7 +930,7 @@ def main():
         print("No speakers to process.")
         return
 
-    max_tokens = int(config.get("generation", {}).get("max_tokens", 4096))
+    max_tokens = int(config.get("generation", {}).get("max_tokens", 8192))
     progress_path = os.path.join(root, PERSONA_PROGRESS_FILE)
     fingerprint = hashlib.sha256(json.dumps({
         "advanced": bool(args.advanced),
