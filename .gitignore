@@ -82,3 +82,7 @@ preparer_output/
 # Docker persistent data
 data/
 
+*.mp3
+
+example/
+
