@@ -42,3 +42,79 @@ def atomic_json_write(data, target_path, max_retries=5):
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+# CLAUDE CODE: On Russian books the LLM sometimes types a Cyrillic letter inside
+# a Latin label (or the reverse), e.g. NARRATOR typed with a Cyrillic first
+# letter. Such a label looks right but is a separate speaker with its own voice.
+# A slipped letter can be a look-alike (Cyrillic Er for Latin P) or a same-sound
+# one (Cyrillic En for Latin N), so both readings are tried against known labels.
+# The Cyrillic strings are upper-case letters, position-matched to the Latin ones.
+_CYR_LOOKALIKE = "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0423"
+_LAT_LOOKALIKE = "ABEKMHOPCTXY"
+_CYR_SOUND = ("\u0410\u0411\u0412\u0413\u0414\u0415\u0417\u0418\u041a\u041b"
+              "\u041c\u041d\u041e\u041f\u0420\u0421\u0422\u0423\u0424")
+_LAT_SOUND = "ABVGDEZIKLMNOPRSTUF"
+_MIXED_SCRIPT_CANDIDATES = {
+    "latin": (str.maketrans(_CYR_SOUND, _LAT_SOUND), str.maketrans(_CYR_LOOKALIKE, _LAT_LOOKALIKE)),
+    "cyrillic": (str.maketrans(_LAT_LOOKALIKE, _CYR_LOOKALIKE), str.maketrans(_LAT_SOUND, _CYR_SOUND)),
+}
+
+
+def _letter_scripts(label):
+    latin = sum(1 for ch in label if "A" <= ch.upper() <= "Z")
+    cyrillic = sum(1 for ch in label if "\u0400" <= ch <= "\u04ff")
+    return latin, cyrillic
+
+
+def is_mixed_script_label(label):
+    latin, cyrillic = _letter_scripts(label or "")
+    return bool(latin and cyrillic)
+
+
+def fix_mixed_script_label(label, known_labels):
+    """Return the known single-script label that `label` was meant to be.
+
+    `label` is returned unchanged when it is not mixed-script or when no
+    reading of it matches a label in `known_labels`.
+    """
+    latin, cyrillic = _letter_scripts(label or "")
+    if not (latin and cyrillic):
+        return label
+    majority = "latin" if latin >= cyrillic else "cyrillic"
+    for table in _MIXED_SCRIPT_CANDIDATES[majority]:
+        candidate = label.upper().translate(table)
+        if candidate in known_labels:
+            return candidate
+    return label
+
+
+def fix_mixed_script_speakers(entries, extra_known_labels=()):
+    """Rename mixed-script speaker labels in script entries in place.
+
+    Known labels are NARRATOR, `extra_known_labels` and every single-script
+    speaker already in `entries`. Returns {old_label: new_label} for the renames.
+    """
+    known = {"NARRATOR"} | set(extra_known_labels)
+    known.update(e.get("speaker") for e in entries
+                 if e.get("speaker") and not is_mixed_script_label(e.get("speaker")))
+    renamed = {}
+    for entry in entries:
+        speaker = entry.get("speaker")
+        if speaker and is_mixed_script_label(speaker):
+            fixed = fix_mixed_script_label(speaker, known)
+            if fixed != speaker:
+                entry["speaker"] = fixed
+                renamed[speaker] = fixed
+    return renamed
+
+
+# CLAUDE CODE: ESpeech (F5-TTS) keeps only the first 12 s of a reference clip
+# but all of its ref_text, so with a longer clip it speaks the cut-off end of
+# ref_text instead of the requested text.
+ESPEECH_MAX_REF_SECONDS = 12.0
+
+
+def audio_duration_seconds(path):
+    import soundfile as sf
+    return sf.info(path).duration

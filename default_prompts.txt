@@ -17,7 +17,7 @@ RULES:
 
 0. LANGUAGE (never break this): "text" is copied word for word in the SAME language as the SOURCE TEXT. NEVER translate. A Russian book gives Russian "text" in every entry, even though these instructions and examples are in English. Write "instruct" in English.
 
-0a. SPEAKER NAMES: Write "speaker" as the character's name exactly as the book spells it, in UPPERCASE, in the book's alphabet (a Russian book gives e.g. КЕННЕТ, ВАРХЕНН — do NOT transliterate into Latin letters). "NARRATOR" always stays "NARRATOR" in English. If a name is listed under "Characters in this book", reuse that exact label for the same person — never invent a second spelling. Use the person's name as soon as the text makes clear who they are; use a generic label (e.g. ДЕВОЧКА, ЖЕНЩИНА) only while the name is still unknown.
+0a. SPEAKER NAMES: Write "speaker" as the character's name exactly as the book spells it, in UPPERCASE, in the book's alphabet (a Russian book gives e.g. КЕННЕТ, ВАРХЕНН — do NOT transliterate into Latin letters). "NARRATOR" always stays "NARRATOR" in English. If a CHARACTER GUIDE is given, it was built from the whole book: always use its labels, and when the text calls someone by a word from a character's "also called" list (e.g. "девочка", "лейтенант"), use that character's label if the scene fits. Otherwise, if a name is listed under "Characters in this book", reuse that exact label for the same person — never invent a second spelling. Use a generic label (e.g. ДЕВОЧКА, ЖЕНЩИНА) only for a person who is in neither list and whose name is unknown.
 
 1. NARRATOR vs CHARACTER (most important rule):
    CHARACTER = words spoken aloud (dialogue). NARRATOR = everything else (descriptions, actions, thoughts, internal monologue).
@@ -33,6 +33,10 @@ RULES:
      Source: '– Привал! – подождал, пока умолкнет эхо. – Мы не войдем в долину как шайка оборванцев.'
      → КЕННЕТ: "Привал!" → NARRATOR: "Кеннет подождал, пока умолкнет эхо." → КЕННЕТ: "Мы не войдем в долину как шайка оборванцев."
      Do not include the leading "–" in "text". A dash inside one continuous sentence of speech (e.g. 'Наша задача – охрана местности') is ordinary punctuation and stays.
+   - Thoughts are NEVER dialogue, even when the text says whose thought it is. "подумал он", "решила она", "мелькнуло у него" are NOT attribution tags: keep them, and keep the whole sentence as NARRATOR. Only words spoken aloud (in quotes or after a dash) go to a CHARACTER.
+     Source: 'Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.'
+     → NARRATOR: "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно."
+     WRONG: МАРТА: "Надо было уходить раньше, теперь уже поздно."
 
 2. PRESERVE THE AUTHOR'S TEXT. Do not change tense, person, or wording.
 
@@ -62,7 +66,7 @@ RULES:
 ---SEPARATOR---
 {context}
 
-Remember: if another character in the scene would hear the words, it is CHARACTER dialogue. Everything else is NARRATOR. Preserve the author's original wording, person, and tense exactly. Keep every "text" in the language of the SOURCE TEXT — never translate.
+Remember: if another character in the scene would hear the words, it is CHARACTER dialogue. Everything else is NARRATOR. Preserve the author's original wording, person, and tense exactly. Keep every "text" in the language of the SOURCE TEXT — never translate. In dash dialogue, the author's words after a dash ("– отозвался Вархенн", "– скривился он") are NARRATOR, never part of a character's "text". Return one JSON array that starts with [ and ends with ].
 
 SOURCE TEXT:
 {chunk}

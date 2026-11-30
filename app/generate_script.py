@@ -6,7 +6,7 @@ import argparse
 import hashlib
 from openai import OpenAI
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
-from utils import atomic_json_write, is_gemini_model
+from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 # Cap for single-speaker mode: entries at this size pass through
 # group_into_chunks (MAX_CHUNK_CHARS=500) as-is without further splitting.
@@ -30,6 +30,12 @@ def clean_json_string(text):
         match = re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
         if match:
             text = match.group(1).strip()
+
+    # CLAUDE CODE: Models sometimes return the entries without the surrounding
+    # [ ]. Wrap them; repair_json_array adds any missing commas between objects.
+    stripped = text.strip()
+    if stripped.startswith('{'):
+        text = '[' + stripped + ']'
 
     # Find the JSON array - match from first [ to its closing ]
     # Use a bracket counter to find the correct closing bracket
@@ -252,7 +258,7 @@ def split_into_chunks(text, max_size=3000):
 
     return chunks
 
-def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None):
+def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, character_guide=None):
     """Process a text chunk and return JSON script entries"""
     # Use provided prompts or fall back to defaults
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
@@ -266,6 +272,17 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         context_parts.append("(End of text)")
     else:
         context_parts.append(f"(Part {chunk_num} of {total_chunks})")
+
+    # CLAUDE CODE: The guide is built from the whole book before the first chunk,
+    # so this chunk knows who unnamed references ("девочка") really are.
+    if character_guide:
+        from character_guide import format_guide_for_chunk
+        guide_text = format_guide_for_chunk(character_guide)
+        if guide_text:
+            context_parts.append(
+                "CHARACTER GUIDE (built from the whole book). Use these labels as \"speaker\"; "
+                "\"also called\" lists other ways the text refers to that person:\n" + guide_text
+            )
 
     if previous_entries and len(previous_entries) > 0:
         # Build character roster for name consistency across chunks
@@ -524,6 +541,17 @@ def main():
 
     print(f"Split into {total_chunks} chunks at paragraph/sentence boundaries")
 
+    character_guide = None
+    guide_section_chars = int(generation_config.get("character_guide_section_chars", 110000) or 0)
+    if guide_section_chars > 0:
+        from character_guide import build_character_guide
+        character_guide = build_character_guide(
+            client, model_name, book_content, split_into_chunks, repair_json_array, clean_json_string,
+            section_chars=guide_section_chars,
+        )
+    else:
+        print("Character guide is off (character_guide_section_chars = 0).")
+
     fingerprint = _script_fingerprint(book_content, chunk_size)
     completed_chunks, all_entries = _load_script_progress(fingerprint)
     if completed_chunks:
@@ -547,7 +575,8 @@ def main():
             top_k=top_k,
             min_p=min_p,
             presence_penalty=presence_penalty,
-            banned_tokens=banned_tokens
+            banned_tokens=banned_tokens,
+            character_guide=character_guide,
         )
         # CLAUDE CODE: Every chunk contains text, so no entries means the LLM
         # call failed (e.g. quota exhausted). Stop instead of silently leaving
@@ -556,6 +585,13 @@ def main():
             print(f"Error: chunk {i}/{total_chunks} produced no entries after retries. "
                   f"Progress is saved; run Generate Script again to resume from this chunk.")
             sys.exit(1)
+
+        # CLAUDE CODE: Fixed per chunk so a misspelled label is not passed on to
+        # later chunks through the "Characters in this book" roster.
+        known_labels = {e.get("speaker") for e in all_entries if e.get("speaker")}
+        known_labels.update(g["label"] for g in character_guide or [])
+        for old, new in fix_mixed_script_speakers(entries, known_labels).items():
+            print(f"  Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
 
         all_entries.extend(entries)
         print(f"  Got {len(entries)} entries")

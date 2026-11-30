@@ -8,7 +8,7 @@ import openai
 from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from generate_script import clean_json_string, repair_json_array, salvage_json_entries
-from utils import atomic_json_write, is_gemini_model
+from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 
@@ -560,6 +560,12 @@ def main():
 
             all_corrected.extend(corrected)
             previous_tail = corrected[-2:] if len(corrected) >= 2 else corrected
+
+    # CLAUDE CODE: The review LLM can introduce mixed-alphabet labels too, and
+    # this also repairs scripts generated before generate_script fixed them.
+    # Runs before narrator merging, which only merges entries labelled NARRATOR.
+    for old, new in fix_mixed_script_speakers(all_corrected).items():
+        print(f"Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
 
     # Post-processing: merge consecutive NARRATOR entries with same instruct
     merge_narrators_enabled = generation_config.get("merge_narrators", False)

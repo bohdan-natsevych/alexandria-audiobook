@@ -35,6 +35,9 @@ FIXES TO APPLY:
      {"speaker": "WATSON", "text": "When I hear you give your reasons, the thing always appears to me to be so ridiculously simple.", "instruct": "Amused, reflective."}
    IMPORTANT: Copy the narration text EXACTLY as it appears — do NOT convert first person to third person. "I could not help laughing" stays as "I could not help laughing", NOT "Watson could not help laughing".
    The key test: narration describes what happened (past tense reporting), dialogue is spoken to another character (present tense address). In the example above, "I could not help laughing at the ease..." is the narrator reporting what happened, while "When I hear you give your reasons..." is Watson speaking directly to Holmes.
+   Thoughts are never spoken aloud, so a CHARACTER entry that holds a character's thought becomes NARRATOR. A thought tag ("he thought", "подумал он", "решила она") is NOT an attribution tag to strip: keep it, and move the whole entry to NARRATOR unchanged.
+   WRONG: {"speaker": "МАРТА", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Bitter regret."}
+   RIGHT: {"speaker": "NARRATOR", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Neutral, even narration."}
 
 3. SPLIT DIALOGUE OUT OF NARRATOR ENTRIES
    A NARRATOR entry must NOT contain quoted dialogue. If it does, extract the dialogue as a CHARACTER entry. ALL parts of the original text must be preserved — both the narration AND the dialogue must appear in the output, plus any trailing narration as a separate NARRATOR entry.
