@@ -7,6 +7,7 @@ import argparse
 import shutil
 import tempfile
 import hashlib
+import unicodedata
 import openai
 from openai import OpenAI
 
@@ -89,12 +90,12 @@ def extract_json_object(text):
 def normalize_speaker_name(name):
     if not isinstance(name, str):
         return ""
-    s = name.strip().lower()
+    s = unicodedata.normalize("NFC", name.strip().lower())
     # Remove common honorifics and punctuation for alias heuristics
     s = re.sub(r'^(mr|mrs|ms|miss|dr|prof|sir|lady|lord)\.?\s+', '', s)
-    # CLAUDE CODE: \w keeps letters of every alphabet; with a-z only, Cyrillic
+    # CLAUDE CODE: Keeps letters of every alphabet; with a-z only, Cyrillic
     # labels normalized to "" and never matched.
-    s = re.sub(r'[^\w\s]|_', '', s)
+    s = "".join(ch for ch in s if ch.isalnum() or ch.isspace())
     s = re.sub(r'\s+', ' ', s).strip()
     return s
 
@@ -119,7 +120,7 @@ def _resolve_to_canonical(raw_name: str, allowed: list, threshold=0.4) -> str | 
 
     Tries:
     1. Exact match after normalization.
-    2. Substring match after normalization.
+    2. Whole-name match within a longer label.
     3. Token Jaccard similarity.
     """
     if not raw_name:
@@ -134,10 +135,11 @@ def _resolve_to_canonical(raw_name: str, allowed: list, threshold=0.4) -> str | 
         if normalize_speaker_name(name) == norm_raw:
             return name
 
-    # Step 2: Substring match (either raw is in name, or name is in raw)
+    raw_label = f" {norm_raw} "
     for name in allowed:
         norm_name = normalize_speaker_name(name)
-        if norm_name and (norm_name in norm_raw or norm_raw in norm_name):
+        label = f" {norm_name} "
+        if norm_name and (label in raw_label or raw_label in label):
             return name
 
     # Step 3: Token Jaccard similarity
