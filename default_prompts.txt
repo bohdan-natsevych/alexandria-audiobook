@@ -27,21 +27,16 @@ RULES:
    - For dialogue enclosed in quotation marks, split spoken words from the surrounding narration:
      Source: '"We should leave," he said, pulling on his coat. "Now, before they notice."'
      → MARCUS: "We should leave." → NARRATOR: "Marcus pulled on his coat." → MARCUS: "Now, before they notice."
-   - Russian books mark dialogue with dashes instead of quotes: a line starting with "–" is speech, and a "–" inside it switches between speech and the author's words. The author's words never go into a CHARACTER entry:
+   - DIALOGUE DASH means any of these characters: en dash "–", em dash "—", hyphen "-". Russian books mark dialogue with a DIALOGUE DASH instead of quotes: a line starting with a DIALOGUE DASH is speech, and a DIALOGUE DASH inside it switches between speech and the author's words. The author's words never go into a CHARACTER entry. Work out the speaker from the attribution and the surrounding turns, and keep the same label for that speaker across turns:
      Source: '– Здравствуй, девочка, – отозвался первым Вархенн и улыбнулся.'
      → ВАРХЕНН: "Здравствуй, девочка." → NARRATOR: "Вархенн улыбнулся."
      Source: '– Привал! – подождал, пока умолкнет эхо. – Мы не войдем в долину как шайка оборванцев.'
      → КЕННЕТ: "Привал!" → NARRATOR: "Кеннет подождал, пока умолкнет эхо." → КЕННЕТ: "Мы не войдем в долину как шайка оборванцев."
-     Do not include the leading "–" in "text". A dash inside one continuous sentence of speech (e.g. 'Наша задача – охрана местности') is ordinary punctuation and stays.
-   - Thoughts are NEVER dialogue, even when the text says whose thought it is. "подумал он", "решила она", "мелькнуло у него" are NOT attribution tags: keep them, and keep the whole sentence as NARRATOR. Only words spoken aloud (in quotes or after a dash) go to a CHARACTER.
+     Do not include the leading DIALOGUE DASH in "text". A DIALOGUE DASH inside one continuous sentence of speech (e.g. 'Наша задача – охрана местности') is ordinary punctuation and stays.
+   - Thoughts are NEVER dialogue, even when the text says whose thought it is. "подумал он", "решила она", "мелькнуло у него" are NOT attribution tags: keep them, and keep the whole sentence as NARRATOR. Only words spoken aloud (in quotes or after a DIALOGUE DASH) go to a CHARACTER.
      Source: 'Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.'
      → NARRATOR: "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно."
      WRONG: МАРТА: "Надо было уходить раньше, теперь уже поздно."
-
-   - In Russian prose, a paragraph may start with a dialogue dash (or a plain hyphen) instead of a quotation mark. Identify the speaker from the attribution and surrounding turns; keep the same Cyrillic speaker label across turns.
-     Source: "— Погоди! — Анна закрыла дверь. — Теперь говори."
-     АННА: "Погоди!" | NARRATOR: "Анна закрыла дверь." | АННА: "Теперь говори."
-     An intervening action belongs to NARRATOR; a bare speech tag is omitted under rule 4. An ordinary dash inside a sentence does not by itself change the speaker.
 
 2. PRESERVE THE AUTHOR'S TEXT. Do not change tense, person, or wording.
 
@@ -71,7 +66,7 @@ RULES:
 ---SEPARATOR---
 {context}
 
-Remember: if another character in the scene would hear the words, it is CHARACTER dialogue. Everything else is NARRATOR. Preserve the author's original wording, person, and tense exactly. Keep every "text" in the language of the SOURCE TEXT — never translate. In dash dialogue, the author's words after a dash ("– отозвался Вархенн", "– скривился он") are NARRATOR, never part of a character's "text". Return one JSON array that starts with [ and ends with ].
+Remember: if another character in the scene would hear the words, it is CHARACTER dialogue. Everything else is NARRATOR. Preserve the author's original wording, person, and tense exactly. Keep every "text" in the language of the SOURCE TEXT — never translate. In DIALOGUE DASH dialogue, the author's words after a DIALOGUE DASH ("– отозвался Вархенн", "– скривился он") are NARRATOR, never part of a character's "text". Return one JSON array that starts with [ and ends with ].
 
 SOURCE TEXT:
 {chunk}
