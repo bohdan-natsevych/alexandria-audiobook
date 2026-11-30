@@ -92,8 +92,10 @@ class TTSEngine:
       - "local": Loads Qwen3TTSModel directly. No external server needed.
       - "external": Connects via Gradio client to a running TTS server.
 
-    When language is Russian, clone voices prefer local ESpeech; other voice
-    types still use Qwen (local or external per mode).
+    When language is Russian and tts.russian_clone_engine is "espeech" (the
+    default), clone voices use local ESpeech, which ignores instruct. With
+    "qwen" they use the Qwen Base model like other languages, and local Qwen
+    clones receive each line's instruct.
 
     Models and clients are lazily initialized on first use.
     """
@@ -107,6 +109,7 @@ class TTSEngine:
 
         # Language setting (passed to Qwen3-TTS)
         self._language = tts_config.get("language", "English")
+        self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "espeech")).strip().lower()
 
         # Sub-batching config
         self._sub_batch_enabled = tts_config.get("sub_batch_enabled", True)
@@ -143,8 +146,15 @@ class TTSEngine:
         return str(self._language or "").strip().lower() == "russian"
 
     def _prefer_espeech_clone(self):
-        """Russian audiobooks prefer local ESpeech for clone voices."""
-        return self._is_russian_tts()
+        """Russian clone voices use local ESpeech unless the config selects Qwen."""
+        return self._is_russian_tts() and self._russian_clone_engine == "espeech"
+
+    def max_clone_ref_seconds(self):
+        """Longest usable reference clip for clone voices, or None for no limit."""
+        if self._prefer_espeech_clone():
+            from utils import ESPEECH_MAX_REF_SECONDS
+            return ESPEECH_MAX_REF_SECONDS
+        return None
 
     def _get_espeech(self):
         if self._espeech_engine is None:
@@ -297,23 +307,36 @@ class TTSEngine:
 
     # ── Lazy initialization ──────────────────────────────────────
 
-    def _warmup_model(self, model):
+    def _warmup_model(self, model, voice_clone_prompt=None):
         """Run a short warmup generation to pre-tune MIOpen/GPU solvers.
 
         First generation after model load is ~2x slower due to MIOpen autotuning.
         This warmup pays that cost upfront so real generations run at full speed.
+        Pass voice_clone_prompt for a Base (clone/LoRA) model; without it the
+        model must be CustomVoice.
         """
         import time
         t0 = time.time()
+        text = ("The ancient library stood at the crossroads of two forgotten paths, its weathered "
+                "stone walls covered in ivy that had been growing for centuries.")
         try:
-            model.generate_custom_voice(
-                text="The ancient library stood at the crossroads of two forgotten paths, its weathered stone walls covered in ivy that had been growing for centuries.",
-                language=self._language,
-                speaker="serena",
-                instruct="neutral",
-                non_streaming_mode=True,
-                max_new_tokens=2048,
-            )
+            if voice_clone_prompt is not None:
+                model.generate_voice_clone(
+                    text=text,
+                    language=self._language,
+                    voice_clone_prompt=voice_clone_prompt,
+                    non_streaming_mode=True,
+                    max_new_tokens=2048,
+                )
+            else:
+                model.generate_custom_voice(
+                    text=text,
+                    language=self._language,
+                    speaker="serena",
+                    instruct="neutral",
+                    non_streaming_mode=True,
+                    max_new_tokens=2048,
+                )
             print(f"Warmup done in {time.time()-t0:.1f}s")
         except Exception as e:
             print(f"Warmup failed (non-fatal): {e}")
@@ -520,6 +543,26 @@ class TTSEngine:
             print(f"  Model not cached locally, downloading {model_id}...")
             return model_cls.from_pretrained(model_id, **load_kwargs)
 
+    def _unload_other_qwen_models(self, keep):
+        """Drop every loaded Qwen3-TTS variant except `keep` and free GPU memory.
+
+        Each variant is a separate ~4 GB checkpoint, so only one stays loaded.
+        The caller must hold _model_lock. Clone prompts stay cached: they are
+        plain tensors and remain valid when the Base model is loaded again.
+        """
+        unloaded = []
+        for attr in ("_local_custom_model", "_local_clone_model",
+                     "_local_design_model", "_local_lora_model"):
+            if attr != keep and getattr(self, attr) is not None:
+                setattr(self, attr, None)
+                unloaded.append(attr)
+        if "_local_lora_model" in unloaded:
+            self._lora_adapter_path = None
+            self._lora_prompt_cache.clear()
+        if unloaded:
+            print(f"Unloading TTS models to free GPU memory: {', '.join(unloaded)}")
+            self._clear_gpu_cache()
+
     def _init_local_custom(self):
         """Load Qwen3-TTS CustomVoice model on demand."""
         if self._local_custom_model is not None:
@@ -537,6 +580,7 @@ class TTSEngine:
             device = self._resolve_device()
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
+            self._unload_other_qwen_models(keep="_local_custom_model")
             print(f"Loading Qwen3-TTS CustomVoice model on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
@@ -566,6 +610,7 @@ class TTSEngine:
             device = self._resolve_device()
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
+            self._unload_other_qwen_models(keep="_local_clone_model")
             print(f"Loading Qwen3-TTS Base model (voice cloning) on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
@@ -595,6 +640,7 @@ class TTSEngine:
             device = self._resolve_device()
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
+            self._unload_other_qwen_models(keep="_local_design_model")
             print(f"Loading Qwen3-TTS VoiceDesign model on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
@@ -638,6 +684,7 @@ class TTSEngine:
             device = self._resolve_device()
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
+            self._unload_other_qwen_models(keep="_local_lora_model")
             print(f"Loading Qwen3-TTS Base model + LoRA adapter on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
@@ -697,6 +744,28 @@ class TTSEngine:
         print("Connected to external TTS server.")
         return self._gradio_client
 
+    @staticmethod
+    def _style_instruct_ids(model, instructs, character_style):
+        """Tokenized Base-model instructs, one per text (None where empty).
+
+        Each line's instruct is followed by the speaker's character_style.
+        """
+        instruct_ids = []
+        for inst in instructs:
+            instruct = (inst or "").strip()
+            if character_style:
+                instruct = f"{instruct} {character_style}".strip()
+            if instruct:
+                instruct_formatted = f"<|im_start|>user\n{instruct}<|im_end|>\n"
+                instruct_ids.append(model._tokenize_texts([instruct_formatted])[0])
+            else:
+                instruct_ids.append(None)
+        return instruct_ids
+
+    @staticmethod
+    def _character_style(voice_data):
+        return voice_data.get("character_style", "") or voice_data.get("default_style", "")
+
     # ── Clone prompt cache (local mode) ──────────────────────────
 
     def _get_clone_prompt(self, speaker, voice_config):
@@ -748,13 +817,17 @@ class TTSEngine:
         else:
             return self._external_generate_custom(text, instruct_text, speaker, voice_config, output_path)
 
-    def generate_clone_voice(self, text, speaker, voice_config, output_path):
-        """Generate audio using voice cloning. Returns True on success."""
+    def generate_clone_voice(self, text, speaker, voice_config, output_path, instruct_text=""):
+        """Generate audio using voice cloning. Returns True on success.
+
+        instruct_text is used only by local Qwen clones; ESpeech and the
+        external server ignore it.
+        """
         # CURSOR: Prefer ESpeech for Russian clones; fall back to Qwen otherwise
         if self._prefer_espeech_clone():
             return self._espeech_generate_clone(text, speaker, voice_config, output_path)
         if self._mode == "local":
-            return self._local_generate_clone(text, speaker, voice_config, output_path)
+            return self._local_generate_clone(text, speaker, voice_config, output_path, instruct_text)
         else:
             return self._external_generate_clone(text, speaker, voice_config, output_path)
 
@@ -802,7 +875,7 @@ class TTSEngine:
         voice_type = voice_data.get("type", "custom")
 
         if voice_type == "clone":
-            return self.generate_clone_voice(text, speaker, voice_config, output_path)
+            return self.generate_clone_voice(text, speaker, voice_config, output_path, instruct_text)
         elif voice_type in ("lora", "builtin_lora"):
             return self.generate_lora_voice(text, instruct_text, voice_data, output_path)
         elif voice_type == "design":
@@ -975,13 +1048,9 @@ class TTSEngine:
 
             # Build instruct_ids so the Base model can follow style prompts
             gen_extra = {}
-            instruct = instruct_text or ""
-            character_style = voice_data.get("character_style", "") or voice_data.get("default_style", "")
-            if character_style:
-                instruct = f"{instruct} {character_style}".strip()
-            if instruct:
-                instruct_formatted = f"<|im_start|>user\n{instruct}<|im_end|>\n"
-                gen_extra["instruct_ids"] = model._tokenize_texts([instruct_formatted])
+            instruct_ids = self._style_instruct_ids(model, [instruct_text], self._character_style(voice_data))
+            if instruct_ids[0] is not None:
+                gen_extra["instruct_ids"] = instruct_ids
 
             t_start = time.time()
             wavs, sr = model.generate_voice_clone(
@@ -1080,7 +1149,8 @@ class TTSEngine:
                     output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
                     try:
                         success = self.generate_clone_voice(
-                            chunk["text"], chunk["speaker"], voice_config, output_path
+                            chunk["text"], chunk["speaker"], voice_config, output_path,
+                            chunk.get("instruct", ""),
                         )
                         if success:
                             batch_results["completed"].append(idx)
@@ -1201,7 +1271,7 @@ class TTSEngine:
             traceback.print_exc()
             return False
 
-    def _local_generate_clone(self, text, speaker, voice_config, output_path):
+    def _local_generate_clone(self, text, speaker, voice_config, output_path, instruct_text=""):
         """Generate voice-cloned audio using local Qwen3-TTS Base model."""
         try:
             import torch
@@ -1215,10 +1285,16 @@ class TTSEngine:
 
             import time
 
-            print(f"TTS [local clone] generating for speaker='{speaker}', text='{text[:50]}...'")
+            print(f"TTS [local clone] generating for speaker='{speaker}', "
+                  f"instruct='{instruct_text}', text='{text[:50]}...'")
 
             prompt = self._get_clone_prompt(speaker, voice_config)
             model = self._init_local_clone()
+
+            gen_extra = {}
+            instruct_ids = self._style_instruct_ids(model, [instruct_text], self._character_style(voice_data))
+            if instruct_ids[0] is not None:
+                gen_extra["instruct_ids"] = instruct_ids
 
             if seed >= 0:
                 torch.manual_seed(seed)
@@ -1226,9 +1302,11 @@ class TTSEngine:
             t_start = time.time()
             wavs, sr = model.generate_voice_clone(
                 text=text,
+                language=self._language,
                 voice_clone_prompt=prompt,
                 non_streaming_mode=True,
                 max_new_tokens=2048,
+                **gen_extra,
             )
             gen_time = time.time() - t_start
 
@@ -1454,16 +1532,6 @@ class TTSEngine:
             speaker_groups.setdefault(speaker, []).append(chunk)
 
         model = self._init_local_clone()
-
-        # Warmup on first batch to pre-tune MIOpen/GPU solvers
-        # Uses CustomVoice model (not Base) since warmup just needs to
-        # exercise MIOpen/GPU solvers and wake the GPU from deep sleep.
-        if self._warmup_needed:
-            warmup_model = self._init_local_custom()
-            print("Running batch warmup generation...")
-            self._warmup_model(warmup_model)
-            self._warmup_needed = False
-
         self._clear_gpu_cache()
 
 
@@ -1479,12 +1547,20 @@ class TTSEngine:
                     results["failed"].append((chunk["index"], str(e)))
                 continue
 
+            if self._warmup_needed:
+                print("Running batch warmup generation...")
+                self._warmup_model(model, voice_clone_prompt=prompt)
+                self._warmup_needed = False
+
+            character_style = self._character_style(voice_config.get(speaker, {}))
             texts = [c["text"] for c in group]
+            instructs_raw = [c.get("instruct", "") for c in group]
             indices = [c["index"] for c in group]
 
             # Sort by text length for sub-batching efficiency
             sort_order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
             texts = [texts[i] for i in sort_order]
+            instructs_raw = [instructs_raw[i] for i in sort_order]
             indices = [indices[i] for i in sort_order]
 
             # Estimate max batch size from VRAM + clone prompt overhead
@@ -1500,18 +1576,26 @@ class TTSEngine:
 
             for sb_idx, (start, end) in enumerate(sub_batches):
                 sb_texts = texts[start:end]
+                sb_instructs = instructs_raw[start:end]
                 sb_indices = indices[start:end]
 
                 print(f"  Sub-batch {sb_idx+1}/{len(sub_batches)}: {len(sb_texts)} chunks "
                       f"({len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
 
                 try:
+                    instruct_ids = self._style_instruct_ids(model, sb_instructs, character_style)
+                    gen_extra = {}
+                    if any(iid is not None for iid in instruct_ids):
+                        gen_extra["instruct_ids"] = instruct_ids
+
                     t_start = time.time()
                     wavs_list, sr = model.generate_voice_clone(
                         text=sb_texts,
+                        language=[self._language] * len(sb_texts),
                         voice_clone_prompt=prompt,
                         non_streaming_mode=True,
                         max_new_tokens=2048,
+                        **gen_extra,
                     )
                     gen_time = time.time() - t_start
 
@@ -1586,15 +1670,6 @@ class TTSEngine:
         self._clear_gpu_cache()
 
 
-        # Warmup on first batch to pre-tune MIOpen/GPU solvers
-        # Uses CustomVoice model (not Base) since warmup just needs to
-        # exercise MIOpen/GPU solvers and wake the GPU from deep sleep.
-        if self._warmup_needed:
-            warmup_model = self._init_local_custom()
-            print("Running batch warmup generation...")
-            self._warmup_model(warmup_model)
-            self._warmup_needed = False
-
         t_total_start = time.time()
         total_audio_duration = 0.0
 
@@ -1640,7 +1715,12 @@ class TTSEngine:
                     results["failed"].append((chunk["index"], str(e)))
                 continue
 
-            character_style = voice_data.get("character_style", "") or voice_data.get("default_style", "")
+            if self._warmup_needed:
+                print("Running batch warmup generation...")
+                self._warmup_model(model, voice_clone_prompt=prompt)
+                self._warmup_needed = False
+
+            character_style = self._character_style(voice_data)
 
             texts = [c["text"] for c in group]
             instructs_raw = [c.get("instruct", "") for c in group]
@@ -1673,16 +1753,7 @@ class TTSEngine:
 
                 try:
                     # Build instruct_ids list for this sub-batch
-                    instruct_ids = []
-                    for inst in sb_instructs:
-                        instruct = inst or ""
-                        if character_style:
-                            instruct = f"{instruct} {character_style}".strip()
-                        if instruct:
-                            instruct_formatted = f"<|im_start|>user\n{instruct}<|im_end|>\n"
-                            instruct_ids.append(model._tokenize_texts([instruct_formatted])[0])
-                        else:
-                            instruct_ids.append(None)
+                    instruct_ids = self._style_instruct_ids(model, sb_instructs, character_style)
 
                     gen_extra = {}
                     if any(iid is not None for iid in instruct_ids):

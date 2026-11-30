@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Optional, Dict
+from typing import List, Literal, Optional, Dict
 import re
 import time
 import queue
@@ -248,7 +248,11 @@ class TTSConfig(BaseModel):
     mode: str = "local"  # "local" or "external"
     url: str = "http://127.0.0.1:7860"  # external mode only
     device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
-    language: str = "Russian"  # TTS language (Russian = ESpeech engine)
+    language: str = "Russian"  # TTS language passed to Qwen3-TTS
+    # CLAUDE CODE: Engine for clone voices when language is Russian. "espeech": F5-TTS +
+    # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen": Qwen3-TTS Base,
+    # follows each line's instruct. Other languages always use Qwen.
+    russian_clone_engine: Literal["espeech", "qwen"] = "espeech"
     parallel_workers: int = 16  # concurrent TTS workers
     batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
@@ -262,7 +266,10 @@ class TTSConfig(BaseModel):
 
 class GenerationConfig(BaseModel):
     chunk_size: int = 3000
-    max_tokens: int = 8192  # must stay below the llama-server context (16384)
+    max_tokens: int = 8192  # must stay below the llama-server context
+    character_guide_section_chars: int = 110000  # whole-book character guide section size; 0 = off
+    narrator_voice_description: str = ""  # persona generation uses it for NARRATOR instead of asking the LLM; "" = LLM
+    persona_voice_takes: int = 3  # reference clips designed per persona; the one whose speech matches its text best is kept
     temperature: float = 0.6
     top_p: float = 0.8
     top_k: int = 20
@@ -533,6 +540,7 @@ async def get_config():
             "url": "http://127.0.0.1:7860",
             "device": "auto",
             "language": "Russian",
+            "russian_clone_engine": "espeech",
             "parallel_workers": 16,
             "compile_codec": False,
             "sub_batch_enabled": True,
@@ -543,6 +551,9 @@ async def get_config():
         "generation": {
             "chunk_size": 3000,
             "max_tokens": 8192,
+            "character_guide_section_chars": 110000,
+            "narrator_voice_description": "",
+            "persona_voice_takes": 3,
             "temperature": 0.6,
             "top_p": 0.8,
             "top_k": 20,
@@ -1474,7 +1485,18 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         )
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
-        return {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}"}
+        result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}"}
+        # CLAUDE CODE: A saved preview becomes the clone reference, and ESpeech
+        # refuses references over its limit, so the UI warns before saving.
+        from utils import audio_duration_seconds
+        result["duration"] = round(audio_duration_seconds(wav_path), 2)
+        max_seconds = engine.max_clone_ref_seconds()
+        if max_seconds is not None and result["duration"] > max_seconds:
+            result["warning"] = (
+                f"The preview is {result['duration']:.1f}s. Russian clone voices (ESpeech) only accept "
+                f"references up to {max_seconds:.0f}s. Use a shorter sample text before saving."
+            )
+        return result
     except Exception as e:
         logger.error(f"Voice design preview failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))

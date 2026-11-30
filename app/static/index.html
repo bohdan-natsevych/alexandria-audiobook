@@ -155,6 +155,14 @@
                                 </select>
                                 <div class="form-text">Language for audio synthesis only. To generate scripts in another language, edit the prompts under Prompt Settings (Advanced).</div>
                             </div>
+                            <div class="col-md-3" id="tts-russian-clone-engine-group">
+                                <label class="form-label">Russian Clone Engine</label>
+                                <select class="form-select" id="tts-russian-clone-engine">
+                                    <option value="espeech" selected>ESpeech (stress marks, ignores instructions)</option>
+                                    <option value="qwen">Qwen3-TTS (follows instructions)</option>
+                                </select>
+                                <div class="form-text">Engine for Clone voices when TTS Language is Russian.</div>
+                            </div>
                             <div class="col-md-2">
                                 <label class="form-label">Parallel Workers</label>
                                 <input type="number" class="form-control" id="parallel-workers" value="16" min="1">
@@ -234,6 +242,25 @@
                                     <label class="form-label">Max Tokens (response)</label>
                                     <input type="number" class="form-control" id="max-tokens" value="8192" min="256">
                                     <div class="form-text">Maximum tokens for LLM response. Increase if output is being truncated.</div>
+                                </div>
+                            </div>
+                            <div class="row mb-3">
+                                <div class="col-md-6">
+                                    <label class="form-label">Character Guide Section (characters)</label>
+                                    <input type="number" class="form-control" id="character-guide-section-chars" value="110000" min="0" step="1000">
+                                    <div class="form-text">Before the script is written, the LLM reads the book in sections of this size and builds a guide of who is who (names, roles, other ways the text refers to each character). Needs an LLM context of about 48k tokens for 110000. 0 = off.</div>
+                                </div>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label">Narrator Voice Description</label>
+                                <textarea class="form-control" id="narrator-voice-description" rows="2" placeholder="e.g. Male, 35 years old, low-pitched deep baritone voice, calm and steady, clear articulation, professional audiobook narrator, even pace."></textarea>
+                                <div class="form-text">Generate Personas designs the NARRATOR voice from this text instead of an LLM-written description. Name gender, age and pitch plainly. Empty = the LLM writes it.</div>
+                            </div>
+                            <div class="row mb-3">
+                                <div class="col-md-6">
+                                    <label class="form-label">Voice Takes per Persona</label>
+                                    <input type="number" class="form-control" id="persona-voice-takes" value="3" min="1" max="10" step="1">
+                                    <div class="form-text">Generate Personas designs up to this many reference clips per speaker, checks each with speech recognition and keeps the one that says its text most exactly. It stops early on a near-perfect take. Each take adds about one voice-design run.</div>
                                 </div>
                             </div>
                             <h6 class="mb-3">LLM Sampling Parameters</h6>
@@ -1181,6 +1208,7 @@
                 document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
                 document.getElementById('tts-device').value = config.tts.device || 'auto';
                 document.getElementById('tts-language').value = config.tts.language || 'Russian';
+                document.getElementById('tts-russian-clone-engine').value = config.tts.russian_clone_engine || 'espeech';
                 document.getElementById('parallel-workers').value = config.tts.parallel_workers || 16;
                 if (config.tts.batch_seed != null) {
                     document.getElementById('batch-seed').value = config.tts.batch_seed;
@@ -1263,6 +1291,13 @@
                     if (config.generation.max_tokens) {
                         document.getElementById('max-tokens').value = config.generation.max_tokens;
                     }
+                    if (config.generation.character_guide_section_chars != null) {
+                        document.getElementById('character-guide-section-chars').value = config.generation.character_guide_section_chars;
+                    }
+                    document.getElementById('narrator-voice-description').value = config.generation.narrator_voice_description || '';
+                    if (config.generation.persona_voice_takes != null) {
+                        document.getElementById('persona-voice-takes').value = config.generation.persona_voice_takes;
+                    }
                     if (config.generation.temperature != null) {
                         document.getElementById('temperature').value = config.generation.temperature;
                     }
@@ -1321,6 +1356,9 @@
             }
             document.getElementById('chunk-size').value = 3000;
             document.getElementById('max-tokens').value = 8192;
+            document.getElementById('character-guide-section-chars').value = 110000;
+            document.getElementById('narrator-voice-description').value = '';
+            document.getElementById('persona-voice-takes').value = 3;
             document.getElementById('temperature').value = 0.6;
             document.getElementById('top-p').value = 0.8;
             document.getElementById('top-k').value = 0;
@@ -1342,6 +1380,8 @@
             e.preventDefault();
 
             let chunkSize = parseInt(document.getElementById('chunk-size').value) || 3000;
+            const guideSection = parseInt(document.getElementById('character-guide-section-chars').value);
+            const guideSectionChars = Number.isNaN(guideSection) ? 110000 : Math.max(0, guideSection);
 
             // Validate parallel workers
             let parallelWorkers = parseInt(document.getElementById('parallel-workers').value) || 2;
@@ -1359,6 +1399,7 @@
                     url: document.getElementById('tts-url').value,
                     device: document.getElementById('tts-device').value,
                     language: document.getElementById('tts-language').value,
+                    russian_clone_engine: document.getElementById('tts-russian-clone-engine').value,
                     parallel_workers: parallelWorkers,
                     batch_seed: document.getElementById('batch-seed').value ? parseInt(document.getElementById('batch-seed').value) : null,
                     compile_codec: document.getElementById('compile-codec').checked,
@@ -1381,7 +1422,10 @@
                 },
                 generation: {
                     chunk_size: chunkSize,
-                    max_tokens: parseInt(document.getElementById('max-tokens').value) || 4096,
+                    max_tokens: parseInt(document.getElementById('max-tokens').value) || 8192,
+                    character_guide_section_chars: guideSectionChars,
+                    narrator_voice_description: document.getElementById('narrator-voice-description').value.trim(),
+                    persona_voice_takes: Math.max(1, parseInt(document.getElementById('persona-voice-takes').value) || 3),
                     temperature: parseFloat(document.getElementById('temperature').value),
                     top_p: parseFloat(document.getElementById('top-p').value),
                     top_k: parseInt(document.getElementById('top-k').value),
@@ -2836,9 +2880,13 @@
                 const audio = document.getElementById('design-preview-audio');
                 audio.src = result.audio_url + '?t=' + Date.now();
                 previewContainer.style.display = 'block';
-                statusEl.innerHTML = window._editingDesignedVoiceId
-                    ? '<span class="text-success"><i class="fas fa-check me-1"></i>Voice re-designed</span>'
-                    : '<span class="text-success"><i class="fas fa-check me-1"></i>Preview ready</span>';
+                if (result.warning) {
+                    statusEl.innerHTML = `<span class="text-warning"><i class="fas fa-exclamation-triangle me-1"></i>${escapeHtml(result.warning)}</span>`;
+                } else {
+                    statusEl.innerHTML = window._editingDesignedVoiceId
+                        ? '<span class="text-success"><i class="fas fa-check me-1"></i>Voice re-designed</span>'
+                        : '<span class="text-success"><i class="fas fa-check me-1"></i>Preview ready</span>';
+                }
 
                 // Extract filename from URL for save
                 window._currentPreviewFile = result.audio_url.split('/').pop().split('?')[0];

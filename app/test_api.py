@@ -131,9 +131,12 @@ def test_save_config_roundtrip():
     # Build test config with modified language
     test_config = {
         "llm": original["llm"],
-        "tts": {**original.get("tts", {}), "language": "_test_roundtrip_lang"},
+        "tts": {**original.get("tts", {}), "language": "_test_roundtrip_lang",
+                "russian_clone_engine": "qwen"},
         "prompts": original.get("prompts"),
-        "generation": original.get("generation"),
+        "generation": {**(original.get("generation") or {}),
+                       "narrator_voice_description": "_test_narrator_description",
+                       "persona_voice_takes": 5},
     }
     test_config["tts"].setdefault("mode", "external")
     test_config["tts"].setdefault("url", "http://127.0.0.1:7860")
@@ -149,10 +152,16 @@ def test_save_config_roundtrip():
     readback = r.json()
     if readback.get("tts", {}).get("language") != "_test_roundtrip_lang":
         raise TestFailure("Config round-trip failed: language not persisted")
+    if readback.get("tts", {}).get("russian_clone_engine") != "qwen":
+        raise TestFailure("Config round-trip failed: russian_clone_engine not persisted")
 
     # Verify generation section persists
     if original.get("generation") and not readback.get("generation"):
         raise TestFailure("Config round-trip failed: generation section dropped")
+    if readback.get("generation", {}).get("narrator_voice_description") != "_test_narrator_description":
+        raise TestFailure("Config round-trip failed: narrator_voice_description not persisted")
+    if readback.get("generation", {}).get("persona_voice_takes") != 5:
+        raise TestFailure("Config round-trip failed: persona_voice_takes not persisted")
 
     # Verify review prompts persist through config save
     readback_prompts = readback.get("prompts", {})
@@ -780,6 +789,9 @@ def test_voice_design_preview():
     assert_status(r, 200)
     data = r.json()
     assert_key(data, "audio_url")
+    assert_key(data, "duration")
+    if not data["duration"] > 0:
+        raise TestFailure(f"Expected a positive preview duration, got {data['duration']}")
     shared["preview_file"] = data["audio_url"].split("/")[-1]
 
 

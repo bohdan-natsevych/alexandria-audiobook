@@ -92,7 +92,9 @@ def normalize_speaker_name(name):
     s = name.strip().lower()
     # Remove common honorifics and punctuation for alias heuristics
     s = re.sub(r'^(mr|mrs|ms|miss|dr|prof|sir|lady|lord)\.?\s+', '', s)
-    s = re.sub(r'[^a-z0-9\s]', '', s)
+    # CLAUDE CODE: \w keeps letters of every alphabet; with a-z only, Cyrillic
+    # labels normalized to "" and never matched.
+    s = re.sub(r'[^\w\s]|_', '', s)
     s = re.sub(r'\s+', ' ', s).strip()
     return s
 
@@ -268,11 +270,42 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
     return {}
 
 
+# CLAUDE CODE: VoiceDesign reads Russian at roughly 10-11 characters per second,
+# so this keeps a reference clip near 10 s, under the ESpeech 12 s limit.
+REF_TEXT_MAX_CHARS = 100
+# Shorter clips (a name, a one-word reply) carry too little of the voice to clone it well.
+REF_TEXT_MIN_CHARS = 40
+
+
 def pick_ref_text(lines):
-    for ln in lines:
-        if ln and len(ln.strip()) >= 12:
-            return ln.strip()
-    return next((ln.strip() for ln in lines if ln and ln.strip()), "")
+    """The first line of REF_TEXT_MIN_CHARS..REF_TEXT_MAX_CHARS characters,
+    else the first line of at least 12 characters, else the first non-empty one.
+    A longer line is cut down later by _design_reference."""
+    cleaned = [" ".join(str(ln).split()) for ln in lines if ln and str(ln).strip()]
+    for ln in cleaned:
+        if REF_TEXT_MIN_CHARS <= len(ln) <= REF_TEXT_MAX_CHARS:
+            return ln
+    for ln in cleaned:
+        if len(ln) >= 12:
+            return ln
+    return cleaned[0] if cleaned else ""
+
+
+def _checked_ref_text(ref_text, lines):
+    """The LLM's ref_text if it is copied from the speaker's lines and at least
+    REF_TEXT_MIN_CHARS long, else pick_ref_text(lines).
+
+    A paraphrased or invented ref_text is still spoken correctly in the clip,
+    but it is not how the character talks in the book.
+    """
+    from ref_check import contains_text
+
+    ref_text = " ".join(str(ref_text or "").split())
+    if len(ref_text) >= REF_TEXT_MIN_CHARS and contains_text(lines, ref_text):
+        return ref_text
+    if ref_text:
+        print("The LLM's ref_text is too short or not copied from the speaker's lines; using a script line instead.")
+    return pick_ref_text(lines)
 
 
 def parse_alias_decision(text):
@@ -478,9 +511,97 @@ def _fallback_compiled_persona(character_ref):
     return description, ref_text
 
 
-def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text):
+
+def shorten_ref_text(text, max_chars):
+    """Whole leading sentences of `text` within max_chars; if the first sentence
+    alone is too long, it is cut at the last comma or space before max_chars."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= max_chars:
+        return text
+    kept = ""
+    for sentence in re.split(r"(?<=[.!?\u2026])\s+", text):
+        candidate = f"{kept} {sentence}".strip()
+        if len(candidate) > max_chars:
+            break
+        kept = candidate
+    if kept:
+        return kept
+    cut = text[:max_chars]
+    for sep in (", ", "; ", " "):
+        index = cut.rfind(sep)
+        if index >= max_chars // 2:
+            return cut[:index]
+    return cut
+
+
+# CLAUDE CODE: A take matching ref_text this well is used without trying more.
+REF_MATCH_GOOD = 0.97
+# Below this the clip says something other than ref_text, which a clone voice
+# would carry into every line it reads.
+REF_MATCH_MIN = 0.8
+# Clip length preferred among takes that match their text equally well.
+REF_TARGET_SECONDS = 8.0
+
+
+def _design_reference(engine, description, ref_text, takes=1, language=None):
+    """Design up to `takes` reference clips and return the best (wav_path, ref_text).
+
+    Each take is trimmed of silent edges and must fit the clone reference limit
+    (a too-long take shortens the text for the next one). Takes are transcribed;
+    the one whose transcript matches its text best wins, then the one closest to
+    REF_TARGET_SECONDS. Takes that are not chosen are deleted.
+    """
+    from ref_check import text_match, transcribe, trim_silent_edges
+    from utils import audio_duration_seconds
+
+    max_seconds = engine.max_clone_ref_seconds()
+    if max_seconds is not None:
+        ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
+    best = None
+    rejected = []
+    for take in range(1, max(1, int(takes)) + 1):
+        wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
+        trim_silent_edges(wav_path)
+        seconds = audio_duration_seconds(wav_path)
+        if max_seconds is not None and seconds > max_seconds:
+            print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
+            rejected.append(wav_path)
+            ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * 0.85))
+            continue
+        heard = transcribe(wav_path, language)
+        score = text_match(ref_text, heard)
+        print(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
+        candidate = (score, -abs(seconds - REF_TARGET_SECONDS), wav_path, ref_text)
+        if best is None or candidate[:2] > best[:2]:
+            if best is not None:
+                rejected.append(best[2])
+            best = candidate
+        else:
+            rejected.append(wav_path)
+        if score >= REF_MATCH_GOOD:
+            break
+    for path in rejected:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if best is None:
+        raise RuntimeError(f"every take was over the {max_seconds:.0f}s reference limit")
+    if best[0] < REF_MATCH_MIN:
+        try:
+            os.remove(best[2])
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"best take matches its text only {best[0]:.0%} (needs {REF_MATCH_MIN:.0%}); "
+            "run Generate Personas again to retry this speaker"
+        )
+    return best[2], best[3]
+
+
+def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts=None):
     try:
-        wav_path, sr = engine.generate_voice_design(description=description, sample_text=ref_text)
+        wav_path, ref_text = _design_reference(engine, description, ref_text, **(design_opts or {}))
         dest_dir = os.path.join(root, "designed_voices")
         os.makedirs(dest_dir, exist_ok=True)
         safe = sanitize_filename(speaker)
@@ -557,10 +678,19 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
         return False
 
 
-def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None):
+def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None, narrator_description="",
+                                    design_opts=None):
     """Returns the number of speakers whose voice preview could not be generated."""
     ref_dir = os.path.join(root, "persona_refs")
     os.makedirs(ref_dir, exist_ok=True)
+
+    # CLAUDE CODE: Discovery appends to the reference files batch by batch, so a
+    # run that starts from batch 1 must not build on files from an earlier run.
+    if progress["discovery_batches_done"] == 0:
+        for speaker in selected_speakers:
+            stale_ref = _character_ref_path(ref_dir, speaker)
+            if os.path.exists(stale_ref):
+                os.remove(stale_ref)
 
     batches = list(_batch_entries(script, args.batch_size))
     print(f"Advanced persona generation enabled.")
@@ -637,30 +767,34 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         print(f"Compiling persona for: {speaker}")
         description = ""
         ref_text = ""
-        try:
-            response = _chat(
-                client,
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt or "You produce concise JSON only."},
-                    {"role": "user", "content": _compile_character_prompt(ref, advanced_prompt)}
-                ],
-                temperature=0.25,
-                max_tokens=max_tokens,
-            )
-            parsed = extract_json_object(response.choices[0].message.content.strip())
-            if parsed:
-                description = str(parsed.get("description", "") or "").strip()
-                ref_text = str(parsed.get("ref_text", "") or "").strip()
-        except LLMUnavailableError:
-            raise
-        except Exception as e:
-            print(f"Warning: compile failed for {speaker}: {e}")
+        if narrator_description and speaker in _NARRATOR_LABELS:
+            print(f"Using generation.narrator_voice_description for {speaker}")
+            description = narrator_description
+            ref_text = pick_ref_text(samples.get(speaker, []))
+        else:
+            try:
+                response = _chat(
+                    client,
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt or "You produce concise JSON only."},
+                        {"role": "user", "content": _compile_character_prompt(ref, advanced_prompt)}
+                    ],
+                    temperature=0.25,
+                    max_tokens=max_tokens,
+                )
+                parsed = extract_json_object(response.choices[0].message.content.strip())
+                if parsed:
+                    description = str(parsed.get("description", "") or "").strip()
+                    ref_text = str(parsed.get("ref_text", "") or "").strip()
+            except LLMUnavailableError:
+                raise
+            except Exception as e:
+                print(f"Warning: compile failed for {speaker}: {e}")
 
         if not description:
             description, ref_text = _fallback_compiled_persona(ref)
-        if not ref_text:
-            ref_text = pick_ref_text(samples.get(speaker, []))
+        ref_text = _checked_ref_text(ref_text, samples.get(speaker, []))
         if not ref_text:
             ref_text = f"{speaker} speaks in a clear, natural voice."
         if not description:
@@ -670,7 +804,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         voice_entry = voice_config.get(speaker, {})
         voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace('\\\\', '/')
         voice_config[speaker] = voice_entry
-        if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text):
+        if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts):
             progress["speakers_done"].append(speaker)
         else:
             failed += 1
@@ -684,7 +818,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
 
 def run_basic_persona_generation(selected_speakers, samples, narrator_context, voice_config, client,
                                  model_name, engine, root, args, progress, checkpoint, max_tokens,
-                                 persona_system, persona_user):
+                                 persona_system, persona_user, narrator_description="", design_opts=None):
     """Returns the number of speakers whose persona or voice preview failed."""
     print(f"Processing {len(selected_speakers)} speakers")
 
@@ -785,6 +919,16 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
         try:
             print(f"Generating persona for: {speaker} ({len(lines)} lines samples)")
 
+            if narrator_description and speaker in _NARRATOR_LABELS:
+                print(f"Using generation.narrator_voice_description for {speaker}")
+                if _save_generated_preview(root, engine, voice_config, speaker,
+                                           narrator_description, pick_ref_text(lines), design_opts):
+                    progress["speakers_done"].append(speaker)
+                else:
+                    failed += 1
+                checkpoint()
+                continue
+
             sample_text = "\n".join(lines[:8])
             intro_ctx = narrator_context.get(speaker, [])
             intro_blob = "\n".join(intro_ctx) if intro_ctx else "(No nearby narrator intro lines found.)"
@@ -822,11 +966,10 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
                     "sample_lines": lines
                 })
 
-            if not ref_text:
-                ref_text = pick_ref_text(lines)
+            ref_text = _checked_ref_text(ref_text, lines)
 
             # Generate and save voice preview
-            if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text):
+            if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts):
                 progress["speakers_done"].append(speaker)
             else:
                 failed += 1
@@ -931,11 +1074,21 @@ def main():
         return
 
     max_tokens = int(config.get("generation", {}).get("max_tokens", 8192))
+    # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
+    # LLM-written description is vague and voice design varies run to run.
+    narrator_description = str(config.get("generation", {}).get("narrator_voice_description") or "").strip()
+    from ref_check import whisper_language
+    design_opts = {
+        "takes": max(1, int(config.get("generation", {}).get("persona_voice_takes", 3) or 1)),
+        "language": whisper_language(tts_cfg.get("language")),
+    }
     progress_path = os.path.join(root, PERSONA_PROGRESS_FILE)
     fingerprint = hashlib.sha256(json.dumps({
         "advanced": bool(args.advanced),
         "batch_size": args.batch_size,
         "alias_check": bool(args.alias_check),
+        "narrator_description": narrator_description,
+        "voice_takes": design_opts["takes"],
         "speakers": selected_speakers,
         "script": script,
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -968,12 +1121,14 @@ def main():
                 max_tokens=max_tokens,
                 system_prompt=persona_system,
                 advanced_prompt=persona_advanced,
+                narrator_description=narrator_description,
+                design_opts=design_opts,
             )
         else:
             failed = run_basic_persona_generation(
                 selected_speakers, samples, narrator_context, voice_config, client,
                 model_name, engine, root, args, progress, checkpoint, max_tokens,
-                persona_system, persona_user,
+                persona_system, persona_user, narrator_description, design_opts,
             )
     except LLMUnavailableError as e:
         checkpoint()

@@ -9,15 +9,15 @@ Character lines:
 {sample_lines}
 
 Produce a JSON object with two keys: 'description' and 'ref_text'.
-- 'description': a concise natural-language voice persona describing age, gender, timbre, accent, speaking rate, typical emotional tone, and delivery guidance (2-3 sentences).
-- 'ref_text': a 1-2 sentence short sample that best captures this character's voice and can be used as a TTS reference. Copy it from the character lines in their original language (Russian stays Russian); never translate it.
+- 'description': a concise natural-language voice persona (2-3 sentences). Start with a definite gender, age and pitch (e.g. "Male, about 40, low-pitched"); pick the most likely ones even when the text only hints at them. Then timbre, accent, speaking rate and the character's usual emotional tone. Describe one baseline delivery, not changes of mood.
+- 'ref_text': one or two consecutive sentences copied word for word from the character lines, 60-100 characters in total (about 6-10 seconds of speech), in the character's usual tone. Prefer lines without names, numbers or abbreviations. Keep the original language (Russian stays Russian); never translate or rephrase it.
 Only output the JSON object and nothing else.
 ---SEPARATOR---
 You are compiling an audiobook character reference into a final TTS voice persona.
 Use only supported observations. The final description should be practical for voice design.
 Return ONLY one JSON object with keys:
-- description: 2-4 sentences covering apparent age/gender if inferable, timbre, accent/dialect, pace, emotional baseline, personality, and delivery guidance.
-- ref_text: 1-2 representative spoken sentences from the character, or the best available sample line, copied in their original language (Russian stays Russian); never translate them.
+- description: 2-4 sentences. Start with a definite gender, age and pitch (e.g. "Male, about 40, low-pitched"); pick the most likely ones even when they are only implied. Then timbre, accent/dialect, pace, emotional baseline and personality. Describe one baseline delivery, not changes of mood.
+- ref_text: one or two consecutive sentences copied word for word from the character's sample lines, 60-100 characters in total (about 6-10 seconds of speech), in the character's usual tone. Prefer lines without names, numbers or abbreviations. Keep the original language (Russian stays Russian); never translate or rephrase them.
 
 Character reference:
 {character_ref}

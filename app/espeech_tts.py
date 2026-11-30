@@ -14,6 +14,18 @@ MODEL_FILE = "espeech_tts_rlv2.pt"
 VOCAB_FILE = "vocab.txt"
 
 
+def _check_ref_length(ref_audio_path):
+    from utils import ESPEECH_MAX_REF_SECONDS, audio_duration_seconds
+
+    seconds = audio_duration_seconds(ref_audio_path)
+    if seconds > ESPEECH_MAX_REF_SECONDS:
+        raise ValueError(
+            f"ESpeech reference audio is {seconds:.1f}s, over the {ESPEECH_MAX_REF_SECONDS:.0f}s limit "
+            f"({ref_audio_path}). Longer clips make it speak the reference text instead of the "
+            "requested text. Re-design this voice with a shorter sample text."
+        )
+
+
 class ESpeechEngine:
     """Lazy-loaded ESpeech synthesizer (reference-audio cloning only)."""
 
@@ -125,6 +137,7 @@ class ESpeechEngine:
             raise ValueError("ESpeech requires ref_text matching the reference audio")
         if not text or not str(text).strip():
             raise ValueError("ESpeech generation text is empty")
+        _check_ref_length(ref_audio_path)
 
         from f5_tts.infer.utils_infer import infer_process, preprocess_ref_audio_text
 
@@ -206,6 +219,7 @@ class ESpeechEngine:
             raise FileNotFoundError(f"ESpeech reference audio not found: {ref_audio_path}")
         if not ref_text or not str(ref_text).strip():
             raise ValueError("ESpeech requires ref_text matching the reference audio")
+        _check_ref_length(ref_audio_path)
 
         import torchaudio
         from f5_tts.infer.utils_infer import (
