@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 
 import openai
 
@@ -43,9 +44,34 @@ BOOK SECTION ({part}):
 {section}"""
 
 
-def _fingerprint(book_content, section_chars):
-    # Bump the version when GUIDE_PROMPT changes, so an old guide is rebuilt.
-    return hashlib.sha256(f"guide-v2\n{section_chars}\n{book_content}".encode("utf-8")).hexdigest()
+class GuideSectionFailed(Exception):
+    """A book section got no usable guide reply; progress up to it is saved."""
+
+
+def _fingerprint(book_content, section_chars, model_name, max_tokens):
+    """Identify what a saved guide depends on: book, sectioning, model, prompt and reply limit."""
+    payload = json.dumps({"format": "guide-v3", "section_chars": section_chars, "model": model_name,
+                          "max_tokens": max_tokens, "prompt": GUIDE_PROMPT, "book": book_content},
+                         ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _parse_changes(json_text):
+    """The reply's list of changes, or None unless it is a complete JSON array.
+
+    Only missing or trailing commas are repaired; a reply that has to be cut
+    short or pieced together is not accepted.
+    """
+    if not json_text:
+        return None
+    for candidate in (json_text, re.sub(r'\}\s*\{', '},{', json_text)):
+        for text in (candidate, re.sub(r',\s*\]', ']', candidate)):
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                continue
+            return _normalize(raw)
+    return None
 
 
 def _load_progress(fingerprint):
@@ -58,7 +84,7 @@ def _load_progress(fingerprint):
         print(f"Warning: ignoring unreadable character guide ({e})")
         return 0, []
     if data.get("fingerprint") != fingerprint:
-        print("Ignoring character guide from a different book or section size.")
+        print("Ignoring character guide made from a different book, section size, model or prompt.")
         return 0, []
     return int(data.get("sections_done", 0)), list(data.get("guide", []))
 
@@ -73,14 +99,20 @@ def _save_progress(fingerprint, sections_done, total_sections, guide):
 
 def _normalize(raw):
     """Validate the model's changes: upper-case labels, merge duplicate labels.
-    Returns a list (possibly empty), or None if the reply is not a list."""
+    Returns a list ([] only for the reply []), or None if the reply is not a
+    list or none of its items is a usable character."""
     if not isinstance(raw, list):
         return None
+    if not raw:
+        return []
     merged = {}
+    labelled = 0
     for item in raw:
         if not isinstance(item, dict):
             continue
         label = str(item.get("label") or "").strip().upper()
+        if label:
+            labelled += 1
         if not label or label == "NARRATOR":
             continue
         entry = merged.setdefault(label, {"label": label, "also_called": [], "gender": "unknown",
@@ -96,7 +128,7 @@ def _normalize(raw):
             old = str(old).strip().upper()
             if old and old != label and old not in entry["replaces"]:
                 entry["replaces"].append(old)
-    return list(merged.values())
+    return list(merged.values()) if labelled else None
 
 
 def _add_aliases(entry, aliases):
@@ -148,13 +180,13 @@ def _merge_changes(guide, changes):
     return guide, counts
 
 
-def build_character_guide(client, model_name, book_content, split_into_chunks, repair_json_array,
-                          clean_json_string, section_chars=110000, max_tokens=8192, max_retries=2):
+def build_character_guide(client, model_name, book_content, split_into_chunks, clean_json_string,
+                          section_chars=110000, max_tokens=8192, max_retries=2):
     """Return the character guide (list of dicts), building or resuming it as needed."""
     # Balanced sections: e.g. a 150k-char book with 110k sections gives 2 x ~75k, not 110k + 40k.
     n_sections = max(1, math.ceil(len(book_content) / section_chars))
     sections = split_into_chunks(book_content, max_size=math.ceil(len(book_content) / n_sections) + 2000)
-    fingerprint = _fingerprint(book_content, section_chars)
+    fingerprint = _fingerprint(book_content, section_chars, model_name, max_tokens)
     done, guide = _load_progress(fingerprint)
     if done >= len(sections):
         print(f"Using saved character guide ({len(guide)} characters).")
@@ -203,20 +235,27 @@ def build_character_guide(client, model_name, book_content, split_into_chunks, r
             if choice.finish_reason == "length":
                 print(f"  Guide reply was cut off at max_tokens={max_tokens} (attempt {attempt + 1}).")
                 continue
-            json_text = clean_json_string(choice.message.content or "")
-            if json_text and "".join(json_text.split()) == "[]":
-                changes = []  # nothing new in this section
+            content = choice.message.content or ""
+            # CLAUDE CODE: clean_json_string closes an unterminated array itself;
+            # such a reply is incomplete and must not count as this section's changes.
+            if content.rfind("]") < content.rfind("}"):
+                changes = None
             else:
-                changes = _normalize(repair_json_array(json_text))
+                changes = _parse_changes(clean_json_string(content))
             if changes is not None:
                 break
-            print(f"  Could not read the guide reply as JSON (attempt {attempt + 1}).")
-        if changes is not None:
-            guide, counts = _merge_changes(guide, changes)
-            print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
-                  f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
-        else:
-            print(f"  WARNING: section {i} could not be added to the character guide; keeping the guide so far.")
+            print(f"  Could not read the guide reply as a complete JSON list of characters (attempt {attempt + 1}).")
+        if changes is None:
+            # CLAUDE CODE: The section is not marked as read, so the next run
+            # retries it; the guide built from earlier sections stays saved.
+            raise GuideSectionFailed(
+                f"section {i}/{len(sections)} of the character guide got no usable reply after "
+                f"{max_retries + 1} attempts. The guide from sections 1-{i - 1} is saved; run Generate "
+                f"Script again to retry from section {i}. If it keeps failing, lower Character Guide "
+                f"Section in Setup -> Prompt Settings, or set it to 0 to write the script without a guide.")
+        guide, counts = _merge_changes(guide, changes)
+        print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
+              f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
         _save_progress(fingerprint, i, len(sections), guide)
 
     print(f"Character guide: {len(guide)} characters: {', '.join(e['label'] for e in guide)}")
