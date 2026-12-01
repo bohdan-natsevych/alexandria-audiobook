@@ -8,8 +8,9 @@ Narrator context before first appearance:
 Character lines:
 {sample_lines}
 
-Produce a JSON object with two keys: 'description' and 'ref_text'.
+Produce a JSON object with three keys: 'description', 'voice_traits' and 'ref_text'.
 - 'description': a concise natural-language voice persona (2-3 sentences). Start with a definite gender, age and pitch (e.g. "Male, about 40, low-pitched"); pick the most likely ones even when the text only hints at them. Then timbre, accent, speaking rate and the character's usual emotional tone. Describe one baseline delivery, not changes of mood.
+- 'voice_traits': one short sentence with only the stable voice: gender, age, pitch, timbre, accent and pace (e.g. "Male, about 40, low-pitched, slightly hoarse, unhurried"). No emotions, moods or personality; each line gets its own emotion separately.
 - 'ref_text': one or two consecutive sentences copied word for word from the character lines, 60-100 characters in total (about 6-10 seconds of speech), in the character's usual tone. Prefer lines without names, numbers or abbreviations. Keep the original language (Russian stays Russian); never translate or rephrase it.
 Only output the JSON object and nothing else.
 ---SEPARATOR---
@@ -17,7 +18,10 @@ You are compiling an audiobook character reference into a final TTS voice person
 Use only supported observations. The final description should be practical for voice design.
 Return ONLY one JSON object with keys:
 - description: 2-4 sentences. Start with a definite gender, age and pitch (e.g. "Male, about 40, low-pitched"); pick the most likely ones even when they are only implied. Then timbre, accent/dialect, pace, emotional baseline and personality. Describe one baseline delivery, not changes of mood.
+- voice_traits: one short sentence with only the stable voice: gender, age, pitch, timbre, accent and pace. No emotions, moods or personality; each line gets its own emotion separately.
 - ref_text: one or two consecutive sentences copied word for word from the character's sample lines, 60-100 characters in total (about 6-10 seconds of speech), in the character's usual tone. Prefer lines without names, numbers or abbreviations. Keep the original language (Russian stays Russian); never translate or rephrase them.
+
+The "character_guide" field holds confirmed facts from the whole book (gender, other names, role); prefer them over guesses.
 
 Character reference:
 {character_ref}

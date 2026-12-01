@@ -10,6 +10,7 @@ import hashlib
 import unicodedata
 import openai
 from openai import OpenAI
+import soundfile as sf
 
 from tts import TTSEngine, sanitize_filename
 from utils import atomic_json_write as _atomic_json_write
@@ -363,11 +364,31 @@ def _batch_entries(script, batch_size):
         yield start, script[start:start + batch_size]
 
 
-def _json_preview(data, max_chars=12000):
-    text = json.dumps(data, ensure_ascii=False, indent=2)
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars] + "\n...TRUNCATED..."
+# CLAUDE CODE: Size budget for the character reference in the compile prompt.
+REFERENCE_PROMPT_MAX_CHARS = 12000
+SAMPLE_LINE_MAX_CHARS = 300
+
+
+def _fit_reference(compact, max_chars=REFERENCE_PROMPT_MAX_CHARS):
+    """`compact` as JSON within max_chars, dropping whole list items instead of
+    cutting the JSON text.
+
+    Sample lines (the character's own words, which ref_text must be copied
+    from) are kept longest: other lists lose their last items first, the
+    longest list first; sample lines are trimmed only when nothing else is left.
+    """
+    data = {k: (list(v) if isinstance(v, list) else v) for k, v in compact.items()}
+    data["sample_lines"] = [str(line)[:SAMPLE_LINE_MAX_CHARS] for line in data.get("sample_lines", [])]
+    others = [k for k, v in data.items() if isinstance(v, list) and k != "sample_lines"]
+    while True:
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+        if len(text) <= max_chars:
+            return text
+        candidates = [k for k in others if data[k]] or (["sample_lines"] if len(data["sample_lines"]) > 1 else [])
+        if not candidates:
+            return text
+        key = max(candidates, key=lambda k: len(json.dumps(data[k], ensure_ascii=False)))
+        data[key].pop()
 
 
 def _character_ref_path(ref_dir, speaker):
@@ -420,7 +441,61 @@ def _append_character_ref(ref_dir, speaker, batch_number, character_data):
     return ref
 
 
-def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers):
+def load_character_guide(root):
+    """{label: guide entry} from character_guide.json (built by Generate Script), or {}."""
+    path = os.path.join(root, "character_guide.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            entries = json.load(f).get("guide", [])
+    except (OSError, ValueError) as e:
+        print(f"Warning: ignoring unreadable character guide ({e})")
+        return {}
+    return {e["label"]: e for e in entries if isinstance(e, dict) and e.get("label")}
+
+
+def _guide_facts(guide, speaker):
+    """What the whole-book character guide says about `speaker`, or None."""
+    entry = (guide or {}).get(speaker)
+    if not entry:
+        return None
+    return {k: entry[k] for k in ("gender", "also_called", "about") if entry.get(k)}
+
+
+def same_person_candidates(speakers, guide):
+    """{speaker: [guide labels]} for script speakers that are not guide characters
+    but are listed as another name of one or more of them (e.g. a rank such as
+    "ЛЕЙТЕНАНТ" listed for КЕННЕТ). Several labels mean the name is ambiguous."""
+    from script_check import words
+    found = {}
+    for speaker in speakers:
+        if speaker in guide or speaker.upper() in _NARRATOR_LABELS:
+            continue
+        key = words(speaker)
+        matches = [label for label, entry in guide.items()
+                   if key and any(words(name) == key for name in entry.get("also_called", []))]
+        if matches:
+            found[speaker] = matches
+    return found
+
+
+def report_same_person_candidates(speakers, guide):
+    """Print speakers that may be another character under a second label.
+
+    Nothing is merged automatically: a rank or role can name different people
+    in different scenes, so the user decides in the Voices tab (Alias)."""
+    for speaker, labels in same_person_candidates(speakers, guide).items():
+        if len(labels) == 1:
+            print(f"Check: speaker {speaker} may be {labels[0]} (the character guide lists "
+                  f"'{speaker.lower()}' among {labels[0]}'s names). If it is, set {speaker}'s Alias to "
+                  f"{labels[0]} in the Voices tab so both use one voice.")
+        else:
+            print(f"Check: speaker {speaker} is ambiguous; the character guide uses '{speaker.lower()}' "
+                  f"for {', '.join(labels)}. It gets its own voice unless you set an Alias.")
+
+
+def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=None):
     lines = []
     for offset, entry in enumerate(batch):
         speaker = _entry_speaker(entry)
@@ -431,6 +506,12 @@ def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers):
 
     allowed = "\n".join(f"- {name}" for name in allowed_speakers) if allowed_speakers else "(none)"
     batch_text = "\n".join(lines)
+    known = [guide[name] for name in allowed_speakers if name in (guide or {})]
+    guide_text = ""
+    if known:
+        from character_guide import format_guide_for_chunk
+        guide_text = ("Character guide built from the whole book (confirmed facts; other names the text uses "
+                      "for each label):\n" + format_guide_for_chunk(known) + "\n\n")
     return (
         "You are building character reference files for an audiobook voice generator.\n"
         "Read this batch of script entries and do only two things:\n"
@@ -450,6 +531,7 @@ def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers):
         "  }\n"
         "}\n\n"
         f"Allowed speaker labels:\n{allowed}\n\n"
+        f"{guide_text}"
         f"Script batch:\n{batch_text}"
     )
 
@@ -478,9 +560,10 @@ def _fallback_batch_characters(batch):
     return list(by_speaker.values())
 
 
-def _compile_character_prompt(character_ref, prompt_template=None):
+def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=None):
     compact = {
         "name": character_ref.get("name", ""),
+        "character_guide": guide_facts or {},
         "aliases": character_ref.get("aliases", [])[:20],
         "features": character_ref.get("features", [])[:80],
         "personality": character_ref.get("personality", [])[:80],
@@ -490,14 +573,15 @@ def _compile_character_prompt(character_ref, prompt_template=None):
         "observations": character_ref.get("observations", [])[-30:],
     }
     if prompt_template:
-        return prompt_template.format(character_ref=_json_preview(compact))
+        return prompt_template.format(character_ref=_fit_reference(compact))
     return (
         "You are compiling an audiobook character reference into a final TTS voice persona.\n"
         "Use only supported observations. The final description should be practical for voice design.\n"
         "Return ONLY one JSON object with keys:\n"
         "- description: 2-4 sentences covering apparent age/gender if inferable, timbre, accent/dialect, pace, emotional baseline, personality, and delivery guidance.\n"
+        "- voice_traits: one short sentence with only the stable voice: gender, age, pitch, timbre, accent, pace. No emotions or moods.\n"
         "- ref_text: 1-2 representative spoken sentences from the character, or the best available sample line.\n\n"
-        f"Character reference:\n{_json_preview(compact)}"
+        f"Character reference:\n{_fit_reference(compact)}"
     )
 
 
@@ -601,7 +685,29 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
     return best[2], best[3]
 
 
-def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts=None):
+def _working_clone_reference(root, voice_entry):
+    """True if voice_entry is a clone voice whose reference clip exists and can be read."""
+    ref = (voice_entry or {}).get("ref_audio")
+    if voice_entry.get("type") != "clone" or not ref:
+        return False
+    try:
+        return sf.info(ref if os.path.isabs(ref) else os.path.join(root, ref)).frames > 0
+    except Exception:
+        return False
+
+
+def _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts=None,
+                            voice_traits=""):
+    """Design a reference clip for `speaker` and make it the speaker's clone voice.
+
+    The clip is copied to designed_voices/ and checked before the voice,
+    manifest or checkpoint change. Returns False when no usable clip was made;
+    a previous working clone reference is then kept.
+
+    The full description only designs the clip. character_style, which local
+    Qwen clones add to every line's instruct, gets only the stable voice_traits,
+    so a mood in the description does not compete with each line's own emotion.
+    """
     try:
         wav_path, ref_text = _design_reference(engine, description, ref_text, **(design_opts or {}))
         dest_dir = os.path.join(root, "designed_voices")
@@ -610,10 +716,10 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
         voice_id = f"{safe}_{int(time.time_ns())}"
         dest_filename = f"{voice_id}_preview.wav"
         dest_path = os.path.join(dest_dir, dest_filename)
-        try:
-            shutil.copy2(wav_path, dest_path)
-        except Exception as e:
-            print(f"Warning: Could not copy preview for {speaker}: {e}")
+        shutil.copy2(wav_path, dest_path)
+        if sf.info(dest_path).frames == 0:
+            os.remove(dest_path)
+            raise RuntimeError(f"copied reference clip {dest_path} is empty")
 
         voice_entry = voice_config.get(speaker, {})
         voice_entry.update({
@@ -621,7 +727,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             "ref_audio": os.path.relpath(dest_path, root).replace('\\\\', '/'),
             "ref_text": ref_text,
             "description": description,
-            "character_style": description,
+            "character_style": voice_traits,
             "seed": -1
         })
         voice_config[speaker] = voice_entry
@@ -675,13 +781,16 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     except Exception as e:
         print(f"Error generating voice preview for {speaker}: {e}")
         voice_entry = voice_config.get(speaker, {})
-        voice_entry.update({"type": "design", "description": description, "ref_text": ref_text})
-        voice_config[speaker] = voice_entry
+        if _working_clone_reference(root, voice_entry):
+            print(f"Keeping the previous reference clip for {speaker}: {voice_entry['ref_audio']}")
+        else:
+            voice_entry.update({"type": "design", "description": description, "ref_text": ref_text})
+            voice_config[speaker] = voice_entry
         return False
 
 
 def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None, narrator_description="",
-                                    design_opts=None):
+                                    design_opts=None, guide=None):
     """Returns the number of speakers whose voice preview could not be generated."""
     ref_dir = os.path.join(root, "persona_refs")
     os.makedirs(ref_dir, exist_ok=True)
@@ -704,7 +813,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         # run must skip finished batches or their observations would be added twice.
         if batch_number <= progress["discovery_batches_done"]:
             continue
-        prompt = _build_batch_discovery_prompt(batch_start, batch, selected_speakers)
+        prompt = _build_batch_discovery_prompt(batch_start, batch, selected_speakers, guide)
         print(f"Advanced discovery batch {batch_number}/{len(batches)} ({len(batch)} entries)")
         try:
             response = _chat(
@@ -769,6 +878,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         print(f"Compiling persona for: {speaker}")
         description = ""
         ref_text = ""
+        voice_traits = ""
         if narrator_description and speaker in _NARRATOR_LABELS:
             print(f"Using generation.narrator_voice_description for {speaker}")
             description = narrator_description
@@ -780,7 +890,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
                     model=model_name,
                     messages=[
                         {"role": "system", "content": system_prompt or "You produce concise JSON only."},
-                        {"role": "user", "content": _compile_character_prompt(ref, advanced_prompt)}
+                        {"role": "user", "content": _compile_character_prompt(
+                            ref, advanced_prompt, _guide_facts(guide, speaker))}
                     ],
                     temperature=0.25,
                     max_tokens=max_tokens,
@@ -789,6 +900,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
                 if parsed:
                     description = str(parsed.get("description", "") or "").strip()
                     ref_text = str(parsed.get("ref_text", "") or "").strip()
+                    voice_traits = str(parsed.get("voice_traits", "") or "").strip()
             except LLMUnavailableError:
                 raise
             except Exception as e:
@@ -806,7 +918,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         voice_entry = voice_config.get(speaker, {})
         voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace('\\\\', '/')
         voice_config[speaker] = voice_entry
-        if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts):
+        if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
+                                   voice_traits):
             progress["speakers_done"].append(speaker)
         else:
             failed += 1
@@ -820,7 +933,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
 
 def run_basic_persona_generation(selected_speakers, samples, narrator_context, voice_config, client,
                                  model_name, engine, root, args, progress, checkpoint, max_tokens,
-                                 persona_system, persona_user, narrator_description="", design_opts=None):
+                                 persona_system, persona_user, narrator_description="", design_opts=None,
+                                 guide=None):
     """Returns the number of speakers whose persona or voice preview failed."""
     print(f"Processing {len(selected_speakers)} speakers")
 
@@ -934,6 +1048,10 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
             sample_text = "\n".join(lines[:8])
             intro_ctx = narrator_context.get(speaker, [])
             intro_blob = "\n".join(intro_ctx) if intro_ctx else "(No nearby narrator intro lines found.)"
+            facts = _guide_facts(guide, speaker)
+            if facts:
+                intro_blob = ("Character guide (whole book): "
+                              + json.dumps(facts, ensure_ascii=False) + "\n" + intro_blob)
 
             user_prompt = persona_user.format(
                 speaker=speaker,
@@ -956,9 +1074,11 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
             parsed = extract_json_object(text)
             description = ""
             ref_text = ""
+            voice_traits = ""
             if parsed:
                 description = str(parsed.get("description", "") or "").strip()
                 ref_text = str(parsed.get("ref_text", "") or "").strip()
+                voice_traits = str(parsed.get("voice_traits", "") or "").strip()
 
             if not description:
                 print(f"Warning: LLM did not return parseable JSON for {speaker}. Response preview:\n{text[:300]}")
@@ -971,7 +1091,8 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
             ref_text = _checked_ref_text(ref_text, lines)
 
             # Generate and save voice preview
-            if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts):
+            if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
+                                       voice_traits):
                 progress["speakers_done"].append(speaker)
             else:
                 failed += 1
@@ -1075,6 +1196,11 @@ def main():
         print("No speakers to process.")
         return
 
+    guide = load_character_guide(root)
+    if guide:
+        print(f"Using the character guide ({len(guide)} characters) for persona facts.")
+        report_same_person_candidates(selected_speakers, guide)
+
     max_tokens = int(config.get("generation", {}).get("max_tokens", 8192))
     # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
     # LLM-written description is vague and voice design varies run to run.
@@ -1092,6 +1218,7 @@ def main():
         "narrator_description": narrator_description,
         "voice_takes": design_opts["takes"],
         "speakers": selected_speakers,
+        "guide": guide,
         "script": script,
     }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     progress = _load_persona_progress(progress_path, fingerprint)
@@ -1125,12 +1252,13 @@ def main():
                 advanced_prompt=persona_advanced,
                 narrator_description=narrator_description,
                 design_opts=design_opts,
+                guide=guide,
             )
         else:
             failed = run_basic_persona_generation(
                 selected_speakers, samples, narrator_context, voice_config, client,
                 model_name, engine, root, args, progress, checkpoint, max_tokens,
-                persona_system, persona_user, narrator_description, design_opts,
+                persona_system, persona_user, narrator_description, design_opts, guide,
             )
     except LLMUnavailableError as e:
         checkpoint()
