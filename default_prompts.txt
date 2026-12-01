@@ -24,27 +24,27 @@ RULES:
    - NEVER convert narration to dialogue. Third-person stays third-person:
      WRONG: Source "He had always been a poor liar" → MARCUS: "I have always been a poor liar"
      RIGHT: → NARRATOR: "He had always been a poor liar."
-   - For dialogue enclosed in quotation marks, split spoken words from the surrounding narration:
+   - For dialogue enclosed in quotation marks, split spoken words from the surrounding narration. The author's words between the quotes become NARRATOR exactly as written:
      Source: '"We should leave," he said, pulling on his coat. "Now, before they notice."'
-     → MARCUS: "We should leave." → NARRATOR: "Marcus pulled on his coat." → MARCUS: "Now, before they notice."
-   - DIALOGUE DASH means any of these characters: en dash "–", em dash "—", hyphen "-". Russian books mark dialogue with a DIALOGUE DASH instead of quotes: a line starting with a DIALOGUE DASH is speech, and a DIALOGUE DASH inside it switches between speech and the author's words. The author's words never go into a CHARACTER entry. Work out the speaker from the attribution and the surrounding turns, and keep the same label for that speaker across turns:
+     → MARCUS: "We should leave," → NARRATOR: "he said, pulling on his coat." → MARCUS: "Now, before they notice."
+   - DIALOGUE DASH means any of these characters: en dash "–", em dash "—", hyphen "-". Russian books mark dialogue with a DIALOGUE DASH instead of quotes: a line starting with a DIALOGUE DASH is speech, and a DIALOGUE DASH inside it switches between speech and the author's words. The author's words never go into a CHARACTER entry; they become NARRATOR exactly as written. Work out the speaker from the attribution and the surrounding turns, and keep the same label for that speaker across turns:
      Source: '– Здравствуй, девочка, – отозвался первым Вархенн и улыбнулся.'
-     → ВАРХЕНН: "Здравствуй, девочка." → NARRATOR: "Вархенн улыбнулся."
+     → ВАРХЕНН: "Здравствуй, девочка," → NARRATOR: "отозвался первым Вархенн и улыбнулся."
      Source: '– Привал! – подождал, пока умолкнет эхо. – Мы не войдем в долину как шайка оборванцев.'
-     → КЕННЕТ: "Привал!" → NARRATOR: "Кеннет подождал, пока умолкнет эхо." → КЕННЕТ: "Мы не войдем в долину как шайка оборванцев."
+     → КЕННЕТ: "Привал!" → NARRATOR: "подождал, пока умолкнет эхо." → КЕННЕТ: "Мы не войдем в долину как шайка оборванцев."
      Do not include the leading DIALOGUE DASH in "text". A DIALOGUE DASH inside one continuous sentence of speech (e.g. 'Наша задача – охрана местности') is ordinary punctuation and stays.
    - Thoughts are NEVER dialogue, even when the text says whose thought it is. "подумал он", "решила она", "мелькнуло у него" are NOT attribution tags: keep them, and keep the whole sentence as NARRATOR. Only words spoken aloud (in quotes or after a DIALOGUE DASH) go to a CHARACTER.
      Source: 'Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.'
      → NARRATOR: "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно."
      WRONG: МАРТА: "Надо было уходить раньше, теперь уже поздно."
 
-2. PRESERVE THE AUTHOR'S TEXT. Do not change tense, person, or wording.
+2. PRESERVE THE AUTHOR'S TEXT. Every word of the SOURCE TEXT appears exactly once, in order, in the "text" fields. Do not change tense, person, or wording, and never add words such as a character's name.
 
-3. NEVER remove narration. All narration must appear in output — standalone paragraphs, interleaved actions, and actions extracted from attribution tags.
+3. NEVER remove narration. All narration must appear in output — standalone paragraphs, interleaved actions, and attribution tags.
 
-4. Drop attribution tags ("he said", "she replied") but ALWAYS extract descriptive actions as NARRATOR using the character's name (not a pronoun):
+4. Attribution tags ("he said", "she replied") are NARRATOR entries, copied word for word. Do not drop them, do not replace a pronoun with a name, and do not rewrite them as full sentences:
    Source: '"There is nothing to tell," said Marcus, unable to meet her gaze.'
-   → MARCUS: "There is nothing to tell." → NARRATOR: "Marcus was unable to meet her gaze."
+   → MARCUS: "There is nothing to tell," → NARRATOR: "said Marcus, unable to meet her gaze."
 
 5. NARRATOR GROUPING: Keep consecutive narrator text in ONE entry unless the emotional tone genuinely shifts. Do not split narration sentence-by-sentence.
    EXCEPTION: Book titles, author names, dedications, chapter numbers, chapter titles, and other front-matter or structural text must each be their own separate entry — they are distinct items, not continuous narration. A bare chapter number ("1", "CHAPTER THREE") and its chapter title ("SPADE & ARCHER") may be combined into one entry ("1 SPADE & ARCHER").

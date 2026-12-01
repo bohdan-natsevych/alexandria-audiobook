@@ -6,6 +6,7 @@ import argparse
 import hashlib
 from openai import OpenAI
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
+from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 # Cap for single-speaker mode: entries at this size pass through
@@ -163,26 +164,6 @@ def repair_json_array(json_text):
 
     return None
 
-def collapse_repeated_entries(entries, chunk_num):
-    """Drop entries identical (speaker and text) to the entry before them.
-
-    Used only for a reply that was cut off at max_tokens even after retries,
-    where the model looped on one line until it ran out of tokens.
-    """
-    collapsed = []
-    for entry in entries:
-        if collapsed and entry.get("speaker") == collapsed[-1].get("speaker") \
-                and entry.get("text") == collapsed[-1].get("text"):
-            continue
-        collapsed.append(entry)
-    removed = len(entries) - len(collapsed)
-    if removed:
-        print(f"  Removed {removed} repeated entries from cut-off chunk {chunk_num}.")
-    print(f"  WARNING: chunk {chunk_num} was still cut off after all retries; "
-          "the end of that chunk may be missing. Check it in the Editor tab.")
-    return collapsed
-
-
 def salvage_json_entries(json_text):
     """Last resort: extract individual valid entries with regex."""
     entries = []
@@ -258,12 +239,40 @@ def split_into_chunks(text, max_size=3000):
 
     return chunks
 
-def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, character_guide=None):
-    """Process a text chunk and return JSON script entries"""
-    # Use provided prompts or fall back to defaults
-    sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
-    usr_template = user_prompt_template or DEFAULT_USER_PROMPT
 
+class LLMCallError(Exception):
+    """The LLM API call itself kept failing (network, quota, server error)."""
+
+
+class ChunkRejected(Exception):
+    """Every reply for a chunk was cut off, unreadable or did not match the chunk text."""
+
+
+# CLAUDE CODE: A chunk whose replies are all rejected is retried as two halves,
+# down to this many levels (at most 2**3 = 8 parts per chunk).
+MAX_SPLIT_DEPTH = 3
+SCRIPT_FORMAT_VERSION = "script-v4"
+# CLAUDE CODE: Source text before a chunk that the LLM sees as context, so a
+# dialogue that crosses the chunk boundary keeps its speakers.
+PREVIOUS_SOURCE_CHARS = 800
+SCRIPT_SOURCES_PATH = os.path.join("..", "script_sources.json")
+
+
+def _source_tail(text, max_chars=PREVIOUS_SOURCE_CHARS):
+    """The last paragraphs of `text` within max_chars (the last one is cut at a sentence start if needed)."""
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    tail = text[-max_chars:]
+    for sep in ("\n\n", "\n", ". ", " "):
+        cut = tail.find(sep)
+        if cut != -1:
+            return tail[cut + len(sep):].strip()
+    return tail
+
+
+def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_entries, character_guide,
+                       previous_source=None):
     context_parts = []
 
     if chunk_num == 1:
@@ -284,7 +293,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                 "\"also called\" lists other ways the text refers to that person:\n" + guide_text
             )
 
-    if previous_entries and len(previous_entries) > 0:
+    if previous_entries:
         # Build character roster for name consistency across chunks
         characters_seen = sorted(set(
             entry.get("speaker", "") for entry in previous_entries
@@ -297,11 +306,45 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         tail = previous_entries[-3:]
         context_parts.append("\nPrevious section ended with:")
         for entry in tail:
-            context_parts.append(json.dumps(entry, ensure_ascii=False))
+            context_parts.append(json.dumps(
+                {k: entry.get(k) for k in ("speaker", "text", "instruct")}, ensure_ascii=False))
 
-    context = "\n".join(context_parts)
-    user_prompt = usr_template.format(context=context, chunk=chunk)
+    if previous_source:
+        context_parts.append(
+            "\nSOURCE TEXT JUST BEFORE THIS PART (already converted; context only, never include it in "
+            "your output). Use it to tell who is speaking when dialogue continues into this part:\n"
+            + _source_tail(previous_source))
 
+    return usr_template.format(context="\n".join(context_parts), chunk=chunk)
+
+
+def parse_script_reply(text):
+    """Entries from an LLM reply, or None if no JSON array can be read from it."""
+    json_text = clean_json_string(text or "")
+    if not json_text:
+        return None
+    return repair_json_array(json_text) or salvage_json_entries(json_text)
+
+
+def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2,
+                  system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8,
+                  top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, character_guide=None, label=None,
+                  previous_source=None):
+    """Return script entries for `chunk` that were checked against its text.
+
+    Raises LLMCallError when the API keeps failing and ChunkRejected when every
+    reply was cut off, unreadable, missing a field or not a word-for-word copy
+    of the chunk.
+    """
+    from script_check import coverage_problems, entry_problems
+
+    sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
+    usr_template = user_prompt_template or DEFAULT_USER_PROMPT
+    user_prompt = _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_entries, character_guide,
+                                     previous_source)
+    label = label or f"{chunk_num}/{total_chunks}"
+
+    last_problems = []
     for attempt in range(max_retries + 1):
         try:
             response = client.chat.completions.create(
@@ -322,93 +365,135 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                     }.items() if v is not None
                 }
             )
-
-            choice = response.choices[0]
-            text = choice.message.content.strip()
-            finish_reason = choice.finish_reason
-            usage = getattr(response, 'usage', None)
-
-            # Log raw response for debugging
-            log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
-            os.makedirs(log_dir, exist_ok=True)
-            log_path = os.path.join(log_dir, "llm_responses.log")
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(f"\n{'='*80}\n")
-                lf.write(f"CHUNK {chunk_num}/{total_chunks} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
-                if usage:
-                    lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
-                lf.write(f"{'─'*80}\n")
-                lf.write(text)
-                lf.write(f"\n{'='*80}\n")
-
-            print(f"  finish_reason={finish_reason}", end="")
-            if usage:
-                print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
-            print()
-
-            if finish_reason == "length":
-                print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens.")
-                # CLAUDE CODE: A chunk needs far fewer tokens than max_tokens, so a
-                # cut-off reply almost always means the model got stuck repeating one
-                # line. Keeping it would drop the rest of the chunk, so try again.
-                if attempt < max_retries:
-                    print(f"  Retrying chunk {chunk_num} (attempt {attempt + 2} of {max_retries + 1})...")
-                    continue
-
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
             if attempt < max_retries:
                 continue
-            return []
+            raise LLMCallError(str(e)) from e
 
-        # Clean and extract JSON from response
-        json_text = clean_json_string(text)
+        choice = response.choices[0]
+        text = (choice.message.content or "").strip()
+        finish_reason = choice.finish_reason
+        usage = getattr(response, 'usage', None)
 
-        if not json_text:
-            print(f"Warning: Could not find JSON array in chunk {chunk_num} response (attempt {attempt + 1})")
-            if attempt < max_retries:
-                print("Retrying...")
-                continue
-            print(f"Response preview: {text[:300]}...")
-            return []
+        # Log raw response for debugging
+        log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "llm_responses.log")
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"\n{'=' * 80}\n")
+            lf.write(f"CHUNK {label} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
+            if usage:
+                lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
+            lf.write(f"{'-' * 80}\n")
+            lf.write(text)
+            lf.write(f"\n{'=' * 80}\n")
 
-        # Try to parse, with repair attempts
-        entries = repair_json_array(json_text)
-        if entries and finish_reason == "length":
-            entries = collapse_repeated_entries(entries, chunk_num)
+        print(f"  finish_reason={finish_reason}", end="")
+        if usage:
+            print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
+        print()
 
-        if entries and len(entries) > 0:
-            if attempt > 0:
-                print(f"  Succeeded on retry {attempt + 1}")
-            return entries
+        # CLAUDE CODE: A cut-off reply is never used, not even its complete
+        # entries: the rest of the chunk would be missing from the book.
+        if finish_reason == "length":
+            last_problems = [f"reply cut off at max_tokens={max_tokens}"]
+        else:
+            entries = parse_script_reply(text)
+            last_problems = entry_problems(entries) if entries else ["no JSON array in the reply"]
+            if not last_problems:
+                last_problems = coverage_problems(chunk, entries)
+            if not last_problems:
+                if attempt > 0:
+                    print(f"  Succeeded on retry {attempt + 1}")
+                return entries
 
-        # If repair failed, show warning
-        print(f"Warning: Could not parse chunk {chunk_num} response as JSON (attempt {attempt + 1})")
-        print(f"JSON preview: {json_text[:300]}...")
-
+        print(f"  Reply for chunk {label} rejected (attempt {attempt + 1} of {max_retries + 1}):")
+        for problem in last_problems[:5]:
+            print(f"    - {problem}")
         if attempt < max_retries:
-            print("Retrying with lower temperature...")
+            print("  Retrying...")
+    raise ChunkRejected("; ".join(last_problems[:3]))
 
-        # Last resort: extract individual valid entries with regex
-        salvaged_entries = salvage_json_entries(json_text)
-        if salvaged_entries:
-            if finish_reason == "length":
-                salvaged_entries = collapse_repeated_entries(salvaged_entries, chunk_num)
-            print(f"Regex-salvaged {len(salvaged_entries)} entries from malformed response")
-            return salvaged_entries
 
-    return []
+def split_in_half(text):
+    """Two parts of `text` of about equal size, split between paragraphs or else
+    between sentences; None if it is a single sentence."""
+    for pattern, joiner in ((r'\n\s*\n', "\n\n"), (r'(?<=[.!?…])\s+', " ")):
+        pieces = [p.strip() for p in re.split(pattern, text.strip()) if p.strip()]
+        if len(pieces) < 2:
+            continue
+        total = sum(len(p) for p in pieces)
+        running, best, best_diff = 0, 1, None
+        for k in range(1, len(pieces)):
+            running += len(pieces[k - 1])
+            diff = abs(total - 2 * running)
+            if best_diff is None or diff < best_diff:
+                best, best_diff = k, diff
+        return joiner.join(pieces[:best]), joiner.join(pieces[best:])
+    return None
+
+
+def generate_chunk_entries(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None,
+                           depth=0, label=None, previous_source=None, **kwargs):
+    """process_chunk, retrying a rejected chunk as two smaller halves (recursively)."""
+    label = label or f"{chunk_num}/{total_chunks}"
+    try:
+        return process_chunk(client, model_name, chunk, chunk_num, total_chunks,
+                             previous_entries=previous_entries, label=label,
+                             previous_source=previous_source, **kwargs)
+    except ChunkRejected as e:
+        halves = split_in_half(chunk) if depth < MAX_SPLIT_DEPTH else None
+        if not halves:
+            raise
+        print(f"  Chunk {label} was rejected ({e}); retrying it as two smaller parts.")
+        first = generate_chunk_entries(client, model_name, halves[0], chunk_num, total_chunks,
+                                       previous_entries=previous_entries, depth=depth + 1,
+                                       label=f"{label}.1", previous_source=previous_source, **kwargs)
+        second = generate_chunk_entries(client, model_name, halves[1], chunk_num, total_chunks,
+                                        previous_entries=(previous_entries or []) + first, depth=depth + 1,
+                                        label=f"{label}.2", previous_source=halves[0], **kwargs)
+        return first + second
+
+
+def book_items(book_content, chunk_size):
+    """The book as LLM text chunks and structure records, in reading order.
+
+    Returns a list of ("text", chunk) and (kind, heading_or_None) tuples, where
+    kind is book_structure.SCENE_BREAK or HEADING. Text chunks never span a
+    scene break or heading.
+    """
+    items = []
+    for kind, value in split_book(book_content):
+        if kind == "text":
+            items.extend(("text", chunk) for chunk in split_into_chunks(value, max_size=chunk_size))
+        else:
+            items.append((kind, value))
+    return items
+
 
 SCRIPT_PROGRESS_PATH = os.path.join("..", "script_progress.json")
 
 
-def _script_fingerprint(book_content, chunk_size):
-    """Identify the book and chunking a checkpoint belongs to."""
-    return hashlib.sha256(f"{chunk_size}\n{book_content}".encode("utf-8")).hexdigest()
+def _script_fingerprint(book_content, chunk_size, model_name, system_prompt, user_prompt_template,
+                        sampling, character_guide):
+    """Identify everything a script checkpoint depends on: the book, its chunking,
+    the model, prompts, sampling settings, output format and character guide."""
+    payload = json.dumps({
+        "format": SCRIPT_FORMAT_VERSION,
+        "chunk_size": chunk_size,
+        "model": model_name,
+        "system_prompt": system_prompt,
+        "user_prompt": user_prompt_template,
+        "sampling": sampling,
+        "guide": character_guide or [],
+        "book": book_content,
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _load_script_progress(fingerprint):
-    """Return (completed_chunks, entries) from a matching checkpoint, else (0, [])."""
+    """Return (completed_items, entries) from a matching checkpoint, else (0, [])."""
     if not os.path.exists(SCRIPT_PROGRESS_PATH):
         return 0, []
     try:
@@ -418,24 +503,31 @@ def _load_script_progress(fingerprint):
         print(f"Warning: ignoring unreadable script checkpoint ({e})")
         return 0, []
     if progress.get("fingerprint") != fingerprint:
-        print("Ignoring script checkpoint from a different book or chunk size.")
+        print("Ignoring script checkpoint made from a different book, model, prompt or settings.")
         return 0, []
-    return int(progress.get("completed_chunks", 0)), list(progress.get("entries", []))
+    return int(progress.get("completed_items", 0)), list(progress.get("entries", []))
 
 
-def _write_script_output(all_entries):
-    """Write annotated_script.json and clear stale chunks.json."""
+def _write_script_output(all_entries, source_chunks=None):
+    """Write annotated_script.json (and the source chunks its entries' "src"
+    refers to, for the review) and clear stale chunks.json."""
     output_path = os.path.join("..", "annotated_script.json")
-    with open(output_path, 'w', encoding='utf-8') as f:
-        json.dump(all_entries, f, indent=2, ensure_ascii=False)
+    if source_chunks:
+        atomic_json_write({"chunks": source_chunks}, SCRIPT_SOURCES_PATH)
+    elif os.path.exists(SCRIPT_SOURCES_PATH):
+        os.remove(SCRIPT_SOURCES_PATH)
+    atomic_json_write(all_entries, output_path)
 
     chunks_path = os.path.join("..", "chunks.json")
     if os.path.exists(chunks_path):
         os.remove(chunks_path)
         print("Cleared old chunks.json")
 
-    speakers = set(entry.get("speaker") or entry.get("type") or "UNKNOWN" for entry in all_entries)
-    print(f"\nGenerated {len(all_entries)} script entries")
+    spoken = [e for e in all_entries if e.get("structure") != SCENE_BREAK]
+    speakers = set(entry.get("speaker") or entry.get("type") or "UNKNOWN" for entry in spoken)
+    breaks = sum(1 for e in all_entries if e.get("structure") == SCENE_BREAK)
+    headings = sum(1 for e in all_entries if e.get("structure") == HEADING)
+    print(f"\nGenerated {len(all_entries)} script entries ({headings} headings, {breaks} scene breaks)")
     print(f"Speakers found: {', '.join(sorted(speakers))}")
     print(f"Output saved to: {output_path}")
 
@@ -444,19 +536,23 @@ def run_single_speaker(book_content, speaker_name, instruct):
     """Bypass the LLM and emit one entry per text segment, all attributed
     to a single speaker. Used for first-person memoirs, non-fiction, etc.,
     where character detection is unnecessary."""
-    segments = split_into_chunks(book_content, max_size=SINGLE_SPEAKER_MAX_CHARS)
-    print(f"Split into {len(segments)} narration segments at paragraph/sentence boundaries")
+    entries = []
+    for kind, value in split_book(book_content):
+        if kind == "text":
+            entries.extend({"speaker": speaker_name, "text": segment, "instruct": instruct}
+                           for segment in split_into_chunks(value, max_size=SINGLE_SPEAKER_MAX_CHARS))
+        else:
+            entries.append(structure_entry(kind, value, speaker=speaker_name))
+    print(f"Split into {sum(1 for e in entries if not is_structure(e))} narration segments "
+          f"at paragraph/sentence boundaries")
 
-    entries = [
-        {"speaker": speaker_name, "text": segment, "instruct": instruct}
-        for segment in segments
-    ]
-
-    if not entries:
+    if not any(e.get("text") for e in entries):
         print("Error: No script entries generated (input text is empty?)")
         sys.exit(1)
 
     _write_script_output(entries)
+    if os.path.exists(SCRIPT_PROGRESS_PATH):
+        os.remove(SCRIPT_PROGRESS_PATH)
 
 
 def main():
@@ -515,19 +611,21 @@ def main():
     # Load generation settings
     generation_config = config.get("generation", {})
     chunk_size = generation_config.get("chunk_size", 3000)
-    max_tokens = generation_config.get("max_tokens", 8192)
-    temperature = generation_config.get("temperature", 0.6)
-    top_p = generation_config.get("top_p", 0.8)
-    top_k = generation_config.get("top_k", 20)
-    min_p = generation_config.get("min_p", 0)
-    presence_penalty = generation_config.get("presence_penalty", 0.0)
-    banned_tokens = generation_config.get("banned_tokens", [])
+    sampling = {
+        "max_tokens": generation_config.get("max_tokens", 8192),
+        "temperature": generation_config.get("temperature", 0.6),
+        "top_p": generation_config.get("top_p", 0.8),
+        "top_k": generation_config.get("top_k", 20),
+        "min_p": generation_config.get("min_p", 0),
+        "presence_penalty": generation_config.get("presence_penalty", 0.0),
+        "banned_tokens": generation_config.get("banned_tokens", []),
+    }
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
-    print(f"Chunk size: {chunk_size} chars, Max tokens: {max_tokens}")
-    if banned_tokens:
-        print(f"Banned tokens: {banned_tokens}")
+    print(f"Chunk size: {chunk_size} chars, Max tokens: {sampling['max_tokens']}")
+    if sampling["banned_tokens"]:
+        print(f"Banned tokens: {sampling['banned_tokens']}")
 
     # Create OpenAI client with custom base URL
     client = OpenAI(
@@ -535,78 +633,104 @@ def main():
         api_key=api_key
     )
 
-    # Split into chunks at natural boundaries
-    chunks = split_into_chunks(book_content, max_size=chunk_size)
-    total_chunks = len(chunks)
-
-    print(f"Split into {total_chunks} chunks at paragraph/sentence boundaries")
+    # Split into chunks at natural boundaries; scene breaks and headings become
+    # structure records that are not sent to the LLM.
+    items = book_items(book_content, chunk_size)
+    total_chunks = sum(1 for kind, _ in items if kind == "text")
+    print(f"Split into {total_chunks} chunks at paragraph/sentence boundaries "
+          f"and {len(items) - total_chunks} scene breaks/headings")
 
     character_guide = None
     guide_section_chars = int(generation_config.get("character_guide_section_chars", 110000) or 0)
     if guide_section_chars > 0:
-        from character_guide import build_character_guide
-        character_guide = build_character_guide(
-            client, model_name, book_content, split_into_chunks, repair_json_array, clean_json_string,
-            section_chars=guide_section_chars,
-        )
+        from character_guide import GuideSectionFailed, build_character_guide
+        try:
+            character_guide = build_character_guide(
+                client, model_name, book_content, split_into_chunks, clean_json_string,
+                section_chars=guide_section_chars,
+            )
+        except GuideSectionFailed as e:
+            print(f"Error: {e}")
+            sys.exit(1)
     else:
         print("Character guide is off (character_guide_section_chars = 0).")
 
-    fingerprint = _script_fingerprint(book_content, chunk_size)
-    completed_chunks, all_entries = _load_script_progress(fingerprint)
-    if completed_chunks:
-        print(f"Resuming from checkpoint: {completed_chunks}/{total_chunks} chunks already done "
+    fingerprint = _script_fingerprint(book_content, chunk_size, model_name, system_prompt,
+                                      user_prompt_template, sampling, character_guide)
+    completed_items, all_entries = _load_script_progress(fingerprint)
+    if completed_items:
+        print(f"Resuming from checkpoint: {completed_items}/{len(items)} parts already done "
               f"({len(all_entries)} entries)")
 
-    for i, chunk in enumerate(chunks, 1):
-        if i <= completed_chunks:
+    # CLAUDE CODE: Each entry's "src" is the index of its text chunk in
+    # script_sources.json, so the review can show the LLM the source passage.
+    source_chunks = [value for kind, value in items if kind == "text"]
+    chunk_num = 0
+    previous_source = None
+    for i, (kind, value) in enumerate(items, 1):
+        if i <= completed_items:
+            if kind == "text":
+                chunk_num += 1
+                previous_source = value
             continue
-        print(f"Processing chunk {i}/{total_chunks} ({len(chunk)} chars)...")
+        if kind == "text":
+            chunk_num += 1
 
-        previous = all_entries if len(all_entries) > 0 else None
-        entries = process_chunk(
-            client, model_name, chunk, i, total_chunks,
-            previous_entries=previous,
-            system_prompt=system_prompt,
-            user_prompt_template=user_prompt_template,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            presence_penalty=presence_penalty,
-            banned_tokens=banned_tokens,
-            character_guide=character_guide,
-        )
-        # CLAUDE CODE: Every chunk contains text, so no entries means the LLM
-        # call failed (e.g. quota exhausted). Stop instead of silently leaving
-        # a gap in the book; the checkpoint lets the next run retry this chunk.
-        if not entries:
-            print(f"Error: chunk {i}/{total_chunks} produced no entries after retries. "
-                  f"Progress is saved; run Generate Script again to resume from this chunk.")
-            sys.exit(1)
+        if kind != "text":
+            entries = [structure_entry(kind, value)]
+        else:
+            print(f"Processing chunk {chunk_num}/{total_chunks} ({len(value)} chars)...")
+            spoken = [e for e in all_entries if not is_structure(e)]
+            try:
+                entries = generate_chunk_entries(
+                    client, model_name, value, chunk_num, total_chunks,
+                    previous_entries=spoken or None,
+                    system_prompt=system_prompt,
+                    user_prompt_template=user_prompt_template,
+                    max_tokens=sampling["max_tokens"],
+                    temperature=sampling["temperature"],
+                    top_p=sampling["top_p"],
+                    top_k=sampling["top_k"],
+                    min_p=sampling["min_p"],
+                    presence_penalty=sampling["presence_penalty"],
+                    banned_tokens=sampling["banned_tokens"],
+                    character_guide=character_guide,
+                    previous_source=previous_source,
+                )
+            except LLMCallError as e:
+                print(f"Error: the LLM API failed on chunk {chunk_num}/{total_chunks}: {e}. "
+                      f"Progress is saved; run Generate Script again to resume from this chunk.")
+                sys.exit(1)
+            except ChunkRejected as e:
+                print(f"Error: chunk {chunk_num}/{total_chunks} could not be turned into a script that "
+                      f"matches its text, even in smaller parts ({e}). Progress is saved; run Generate "
+                      f"Script again to retry this chunk. If it keeps failing, see logs/llm_responses.log.")
+                sys.exit(1)
 
-        # CLAUDE CODE: Fixed per chunk so a misspelled label is not passed on to
-        # later chunks through the "Characters in this book" roster.
-        known_labels = {e.get("speaker") for e in all_entries if e.get("speaker")}
-        known_labels.update(g["label"] for g in character_guide or [])
-        for old, new in fix_mixed_script_speakers(entries, known_labels).items():
-            print(f"  Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
+            # CLAUDE CODE: Fixed per chunk so a misspelled label is not passed on to
+            # later chunks through the "Characters in this book" roster.
+            known_labels = {e.get("speaker") for e in all_entries if e.get("speaker")}
+            known_labels.update(g["label"] for g in character_guide or [])
+            for old, new in fix_mixed_script_speakers(entries, known_labels).items():
+                print(f"  Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
+            print(f"  Got {len(entries)} entries")
+            for entry in entries:
+                entry["src"] = chunk_num - 1
+            previous_source = value
 
         all_entries.extend(entries)
-        print(f"  Got {len(entries)} entries")
         atomic_json_write({
             "fingerprint": fingerprint,
-            "total_chunks": total_chunks,
-            "completed_chunks": i,
+            "total_items": len(items),
+            "completed_items": i,
             "entries": all_entries,
         }, SCRIPT_PROGRESS_PATH)
 
-    if not all_entries:
+    if not any(not is_structure(e) for e in all_entries):
         print("Error: No script entries generated")
         sys.exit(1)
 
-    _write_script_output(all_entries)
+    _write_script_output(all_entries, source_chunks)
     os.remove(SCRIPT_PROGRESS_PATH)
 
 
