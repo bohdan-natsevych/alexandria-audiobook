@@ -1689,8 +1689,10 @@ class TTSEngine:
         results = {"completed": [], "failed": []}
         root_dir = os.path.dirname(os.path.dirname(__file__))
 
-        # Group chunks by adapter_path (resolved to absolute)
-        adapter_groups = {}  # adapter_path -> (voice_data, [chunks])
+        # CLAUDE CODE: Group chunks by (adapter_path, seed). Several speakers can share
+        # one adapter; they batch together unless their seeds differ, because the seed
+        # is set once per generate call. Styles are applied per chunk below.
+        adapter_groups = {}  # (adapter_path, seed) -> [chunks]
         for chunk in chunks:
             speaker = chunk.get("speaker", "")
             voice_data = voice_config.get(speaker, {})
@@ -1703,9 +1705,8 @@ class TTSEngine:
             if not os.path.isabs(adapter_path):
                 adapter_path = os.path.join(root_dir, adapter_path)
 
-            if adapter_path not in adapter_groups:
-                adapter_groups[adapter_path] = (voice_data, [])
-            adapter_groups[adapter_path][1].append(chunk)
+            seed = effective_seed(batch_seed, voice_data)
+            adapter_groups.setdefault((adapter_path, seed), []).append(chunk)
 
         self._clear_gpu_cache()
 
@@ -1713,7 +1714,7 @@ class TTSEngine:
         t_total_start = time.time()
         total_audio_duration = 0.0
 
-        for adapter_path, (voice_data, group) in adapter_groups.items():
+        for (adapter_path, seed), group in adapter_groups.items():
             if not os.path.isdir(adapter_path):
                 print(f"  Error: adapter path not found: {adapter_path}")
                 for chunk in group:
@@ -1760,11 +1761,13 @@ class TTSEngine:
                 self._warmup_model(model, voice_clone_prompt=prompt)
                 self._warmup_needed = False
 
-            character_style = self._character_style(voice_data)
-            seed = effective_seed(batch_seed, voice_data)
-
             texts = [c["text"] for c in group]
-            instructs_raw = [c.get("instruct", "") for c in group]
+            # Each line's instruct followed by its own speaker's character_style.
+            instructs_raw = [
+                f"{(c.get('instruct', '') or '').strip()} "
+                f"{self._character_style(voice_config.get(c.get('speaker', ''), {}))}".strip()
+                for c in group
+            ]
             indices = [c["index"] for c in group]
 
             # Sort by text length
@@ -1794,7 +1797,7 @@ class TTSEngine:
 
                 try:
                     # Build instruct_ids list for this sub-batch
-                    instruct_ids = self._style_instruct_ids(model, sb_instructs, character_style)
+                    instruct_ids = self._style_instruct_ids(model, sb_instructs, "")
 
                     def generate(positions, sb_texts=sb_texts, instruct_ids=instruct_ids, prompt=prompt, seed=seed):
                         gen_extra = {}

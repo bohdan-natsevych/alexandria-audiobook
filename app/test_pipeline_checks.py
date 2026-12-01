@@ -273,6 +273,49 @@ class TTSSettingsTests(unittest.TestCase):
         self.assertEqual(self._engine()._clone_tts_text("Да"), "Да")
         self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "Russian"}), "qwen_stress")
 
+    def _lora_batch(self, batch_seed):
+        """Run _local_batch_lora on a fake model; returns [(seed, texts, instructs)] per generate call."""
+        adapter = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, adapter)
+        sf.write(os.path.join(adapter, "ref_sample.wav"), np.zeros(2400, dtype=np.float32), 24000)
+        with open(os.path.join(adapter, "training_meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"ref_sample_text": "x"}, f)
+        voices = {"A": {"adapter_path": adapter, "character_style": "Calm.", "seed": 3},
+                  "B": {"adapter_path": adapter, "character_style": "Gruff.", "seed": 3},
+                  "C": {"adapter_path": adapter, "character_style": "", "seed": 9}}
+        chunks = [{"index": 0, "speaker": "A", "text": "aa", "instruct": "Soft."},
+                  {"index": 1, "speaker": "B", "text": "bbb", "instruct": ""},
+                  {"index": 2, "speaker": "C", "text": "c", "instruct": "Loud."}]
+        calls, seeds = [], []
+        model = types.SimpleNamespace(
+            _tokenize_texts=lambda texts: [t.replace("<|im_start|>user\n", "").replace("<|im_end|>\n", "")
+                                           for t in texts],
+            generate_voice_clone=lambda **kw: calls.append(
+                (seeds[-1] if seeds else -1, kw["text"], kw.get("instruct_ids"))))
+        engine = self._engine()
+        engine._lora_prompt_cache[adapter] = [types.SimpleNamespace(ref_code=None, ref_text="")]
+        engine._warmup_needed = False
+
+        def run_sub_batch(generate, indices, output_dir, results):
+            generate(list(range(len(indices))))
+            return 0.0
+
+        import torch
+        with (mock.patch.object(engine, "_init_local_lora", lambda path: model),
+              mock.patch.object(engine, "_estimate_max_batch_size", lambda *a: 10),
+              mock.patch.object(engine, "_run_sub_batch", run_sub_batch),
+              mock.patch.object(torch, "manual_seed", seeds.append),
+              contextlib.redirect_stdout(io.StringIO())):
+            engine._local_batch_lora(chunks, voices, adapter, batch_seed)
+        return sorted(calls)
+
+    def test_lora_batch_uses_each_speakers_style_and_seed(self):
+        self.assertEqual(self._lora_batch(-1), [
+            (3, ["aa", "bbb"], ["Soft. Calm.", "Gruff."]),   # A and B share the adapter and seed
+            (9, ["c"], ["Loud."]),
+        ])
+        self.assertEqual(self._lora_batch(5), [(5, ["c", "aa", "bbb"], ["Loud.", "Soft. Calm.", "Gruff."])])
+
     def test_clip_at_the_token_ceiling_fails(self):
         engine = self._engine(max_new_tokens=256)   # ~20 s of audio
         out = tempfile.mkdtemp()
