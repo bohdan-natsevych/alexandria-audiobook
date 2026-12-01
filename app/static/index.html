@@ -2022,6 +2022,15 @@
             return true;
         }
 
+        // CLAUDE CODE: At most one pending chunk poll. Render Pending / Regenerate All also
+        // call loadChunks() every 2 s, so a re-arming setTimeout per call piled up chains
+        // of /api/chunks requests that starved the render thread.
+        let chunkPollTimer = null;
+        function scheduleChunkPoll() {
+            if (chunkPollTimer) return;
+            chunkPollTimer = setTimeout(() => { chunkPollTimer = null; loadChunks(false); }, 2000);
+        }
+
         async function loadChunks(forceFullRedraw = false) {
             const tbody = document.getElementById('chunks-table-body');
 
@@ -2057,7 +2066,7 @@
 
                     // Continue polling if generating
                     if (chunks.some(c => c.status === 'generating')) {
-                        setTimeout(() => loadChunks(false), 2000);
+                        scheduleChunkPoll();
                     }
                     return;
                 }
@@ -2122,7 +2131,7 @@
 
                 // If any chunk is generating, poll (without full redraw)
                 if (chunks.some(c => c.status === 'generating')) {
-                    setTimeout(() => loadChunks(false), 2000);
+                    scheduleChunkPoll();
                 }
 
             } catch (e) {
