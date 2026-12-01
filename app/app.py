@@ -249,9 +249,11 @@ class TTSConfig(BaseModel):
     device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
     language: str = "Russian"  # TTS language passed to Qwen3-TTS
     # CLAUDE CODE: Engine for clone voices when language is Russian. "espeech": F5-TTS +
-    # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen": Qwen3-TTS Base,
-    # follows each line's instruct. Other languages always use Qwen.
-    russian_clone_engine: Literal["espeech", "qwen"] = "espeech"
+    # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen_stress": the Qwen
+    # Russian Stress fine-tune of Qwen3-TTS Base, reading a RUAccent-stressed copy of each line
+    # (ru_stress.py). "qwen": Qwen3-TTS Base. Both Qwen options follow each line's instruct.
+    # Other languages always use Qwen Base.
+    russian_clone_engine: Literal["espeech", "qwen_stress", "qwen"] = "qwen_stress"
     parallel_workers: int = 16  # concurrent TTS workers
     batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
@@ -546,7 +548,7 @@ async def get_config():
             "url": "http://127.0.0.1:7860",
             "device": "auto",
             "language": "Russian",
-            "russian_clone_engine": "espeech",
+            "russian_clone_engine": "qwen_stress",
             "parallel_workers": 16,
             "compile_codec": False,
             "sub_batch_enabled": True,

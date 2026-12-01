@@ -16,21 +16,27 @@ def sanitize_filename(name):
     return name.lower()
 
 
+# CLAUDE CODE: Community fine-tune of Qwen3-TTS 1.7B Base that follows Russian
+# stress marks (U+0301 after the stressed vowel); a drop-in Base replacement
+# for voice cloning. Apache-2.0.
+QWEN_RU_STRESS_MODEL = "siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf"
 QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 
 def clone_engine_name(tts_config):
-    """Engine that renders clone voices for this TTS config: "espeech", "qwen" or "external".
+    """Engine that renders clone voices for this TTS config:
+    "espeech", "qwen_stress", "qwen" or "external".
 
-    Russian clone voices use local ESpeech unless tts.russian_clone_engine is "qwen".
+    Russian clone voices use local ESpeech, or the Qwen Russian Stress model
+    with RUAccent stress marks, or plain Qwen Base, per tts.russian_clone_engine.
     """
     language = str(tts_config.get("language", "English") or "").strip().lower()
-    choice = str(tts_config.get("russian_clone_engine", "espeech")).strip().lower()
+    choice = str(tts_config.get("russian_clone_engine", "qwen_stress")).strip().lower()
     if language == "russian" and choice == "espeech":
         return "espeech"
     if tts_config.get("mode", "external") != "local":
         return "external"
-    return "qwen"
+    return "qwen_stress" if language == "russian" and choice == "qwen_stress" else "qwen"
 
 
 # CLAUDE CODE: Qwen3-TTS 12Hz models emit about 12.5 codec tokens per second
@@ -61,10 +67,12 @@ class TTSEngine:
       - "local": Loads Qwen3TTSModel directly. No external server needed.
       - "external": Connects via Gradio client to a running TTS server.
 
-    When language is Russian and tts.russian_clone_engine is "espeech" (the
-    default), clone voices use local ESpeech, which ignores instruct. With
-    "qwen" they use the Qwen Base model like other languages, and local Qwen
-    clones receive each line's instruct (see clone_instruct_mode).
+    When language is Russian and tts.russian_clone_engine is "qwen_stress" (the
+    default), clone voices use the Qwen Russian Stress fine-tune of Base and read
+    a copy of each line with RUAccent stress marks (ru_stress.py). With "espeech"
+    they use local ESpeech, which ignores instruct; with "qwen" they use the Qwen
+    Base model like other languages. Local Qwen clones
+    receive each line's instruct (see clone_instruct_mode).
 
     Models and clients are lazily initialized on first use.
     """
@@ -78,7 +86,7 @@ class TTSEngine:
 
         # Language setting (passed to Qwen3-TTS)
         self._language = tts_config.get("language", "English")
-        self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "espeech")).strip().lower()
+        self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "qwen_stress")).strip().lower()
         self._clone_instruct_mode = str(tts_config.get("clone_instruct_mode", "line_and_traits"))
         if self._clone_instruct_mode not in CLONE_INSTRUCT_MODES:
             raise ValueError(f"tts.clone_instruct_mode must be one of {', '.join(CLONE_INSTRUCT_MODES)}")
@@ -126,6 +134,14 @@ class TTSEngine:
     def _prefer_espeech_clone(self):
         """Russian clone voices use local ESpeech unless the config selects Qwen."""
         return self._clone_engine() == "espeech"
+
+    def _clone_tts_text(self, text):
+        """The text the local clone model reads: with the Qwen Russian Stress model,
+        a copy with RUAccent stress marks and restored "ё" (ru_stress.prepare)."""
+        if self._clone_engine() != "qwen_stress":
+            return text
+        import ru_stress
+        return ru_stress.prepare(text)
 
     def max_clone_ref_seconds(self):
         """Longest usable reference clip for clone voices, or None for no limit."""
@@ -573,7 +589,8 @@ class TTSEngine:
             return self._local_custom_model
 
     def _init_local_clone(self):
-        """Load Qwen3-TTS Base model (for voice cloning) on demand."""
+        """Load the voice-cloning model on demand: Qwen3-TTS Base, or the Qwen
+        Russian Stress fine-tune of it when that engine is selected."""
         if self._local_clone_model is not None:
             return self._local_clone_model
 
@@ -590,7 +607,7 @@ class TTSEngine:
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
             self._unload_other_qwen_models(keep="_local_clone_model")
-            model_id = QWEN_BASE_MODEL
+            model_id = QWEN_RU_STRESS_MODEL if self._clone_engine() == "qwen_stress" else QWEN_BASE_MODEL
             print(f"Loading {model_id} (voice cloning) on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
@@ -1288,6 +1305,7 @@ class TTSEngine:
 
             import time
 
+            text = self._clone_tts_text(text)
             print(f"TTS [local clone] generating for speaker='{speaker}', "
                   f"instruct='{instruct_text}', text='{text[:50]}...'")
 
@@ -1588,7 +1606,7 @@ class TTSEngine:
                 self._warmup_needed = False
 
             seed = effective_seed(batch_seed, voice_config.get(speaker, {}))
-            texts = [c["text"] for c in group]
+            texts = [self._clone_tts_text(c["text"]) for c in group]
             instructs_raw = [c.get("instruct", "") for c in group]
             indices = [c["index"] for c in group]
 

@@ -396,8 +396,15 @@ class ProjectManager:
         engine = {"mode": tts_cfg.get("mode", "external"), "language": tts_cfg.get("language", "English")}
         if voice_type == "clone":
             engine["clone_engine"] = clone_engine_name(tts_cfg)
-            if engine["clone_engine"] == "qwen":
+            if engine["clone_engine"] in ("qwen", "qwen_stress"):
                 engine["clone_instruct_mode"] = tts_cfg.get("clone_instruct_mode", "line_and_traits")
+            if engine["clone_engine"] == "qwen_stress":
+                # The model reads a stress-marked copy of the text; approved
+                # pronunciations of this line's words change that copy.
+                import ru_stress
+                engine["stress_prep"] = ru_stress.PREP_VERSION
+                engine["pronunciations"] = ru_stress.relevant_overrides(
+                    chunk.get("text", ""), ru_stress.load_overrides())
         if engine["mode"] != "local":
             engine["url"] = tts_cfg.get("url")
         files = {}

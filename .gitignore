@@ -41,6 +41,7 @@ script_progress.json
 review_progress.json
 review_failed.json
 script_sources.json
+pronunciations.json
 persona_progress.json
 temp_merge_*/
 temp_batch_*.wav
