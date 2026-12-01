@@ -5,7 +5,6 @@ import threading
 import shutil
 import numpy as np
 import soundfile as sf
-from pydub import AudioSegment
 
 DEFAULT_PAUSE_MS = 500  # Pause between different speakers
 SAME_SPEAKER_PAUSE_MS = 250  # Shorter pause for same speaker continuing
@@ -17,72 +16,42 @@ def sanitize_filename(name):
     return name.lower()
 
 
-def combine_audio_with_pauses(audio_segments, speakers, pause_ms=DEFAULT_PAUSE_MS,
-                              same_speaker_pause_ms=SAME_SPEAKER_PAUSE_MS,
-                              pause_overrides=None):
-    """Combine audio segments with pauses between them.
+QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
-    Args:
-        pause_overrides: Optional list aligned with audio_segments. Each entry is
-            the pause (ms) to insert *after* that segment, or None to use the
-            default speaker-change logic. The last entry is ignored.
+
+def clone_engine_name(tts_config):
+    """Engine that renders clone voices for this TTS config: "espeech", "qwen" or "external".
+
+    Russian clone voices use local ESpeech unless tts.russian_clone_engine is "qwen".
     """
-    if not audio_segments:
-        return None
-
-    combined = audio_segments[0]
-    prev_speaker = speakers[0]
-
-    for i, (segment, speaker) in enumerate(zip(audio_segments[1:], speakers[1:])):
-        override = pause_overrides[i] if pause_overrides else None
-        if override is not None:
-            gap = AudioSegment.silent(duration=override)
-        elif speaker == prev_speaker:
-            gap = AudioSegment.silent(duration=same_speaker_pause_ms)
-        else:
-            gap = AudioSegment.silent(duration=pause_ms)
-        combined += gap + segment
-        prev_speaker = speaker
-
-    return combined
+    language = str(tts_config.get("language", "English") or "").strip().lower()
+    choice = str(tts_config.get("russian_clone_engine", "espeech")).strip().lower()
+    if language == "russian" and choice == "espeech":
+        return "espeech"
+    if tts_config.get("mode", "external") != "local":
+        return "external"
+    return "qwen"
 
 
-def compute_timeline(chunks_with_audio, pause_ms=DEFAULT_PAUSE_MS,
-                     same_speaker_pause_ms=SAME_SPEAKER_PAUSE_MS):
-    """Compute a timeline of (chunk, segment, abs_start_ms) tuples.
+# CLAUDE CODE: Qwen3-TTS 12Hz models emit about 12.5 codec tokens per second
+# of audio, so a clip at least this close to max_new_tokens / 12.5 seconds
+# ran into the token ceiling and is cut off.
+CODEC_TOKENS_PER_SECOND = 12.5
+CUT_OFF_SHARE = 0.98
 
-    Args:
-        chunks_with_audio: list of (chunk_dict, AudioSegment) tuples.
-            Each chunk_dict may have an optional 'pause_after' key (int ms)
-            that overrides the default pause inserted after that chunk.
-        pause_ms: Default pause between different speakers.
-        same_speaker_pause_ms: Default pause when same speaker continues.
+# How local Qwen clone voices use instructs (tts.clone_instruct_mode):
+#   line_and_traits - the line's instruct plus the voice's character_style
+#   line_only       - only the line's instruct
+#   reference_only  - no instruct; the voice comes from the reference clip alone
+CLONE_INSTRUCT_MODES = ("line_and_traits", "line_only", "reference_only")
 
-    Returns:
-        list of (chunk_dict, AudioSegment, abs_start_ms) tuples.
-    """
-    timeline = []
-    cursor_ms = 0
-    prev_speaker = None
-    prev_chunk = None
 
-    for chunk, segment in chunks_with_audio:
-        if prev_speaker is not None:
-            override = prev_chunk.get("pause_after")
-            if override is not None:
-                gap = int(override)
-            elif chunk["speaker"] == prev_speaker:
-                gap = same_speaker_pause_ms
-            else:
-                gap = pause_ms
-            cursor_ms += gap
-
-        timeline.append((chunk, segment, cursor_ms))
-        cursor_ms += len(segment)
-        prev_speaker = chunk["speaker"]
-        prev_chunk = chunk
-
-    return timeline
+def effective_seed(batch_seed, voice_data):
+    """Seed for a batch render: batch_seed when >= 0, else the voice's own seed (-1 = random)."""
+    if batch_seed is not None and int(batch_seed) >= 0:
+        return int(batch_seed)
+    seed = (voice_data or {}).get("seed", -1)
+    return int(seed) if seed not in (None, "") else -1
 
 
 class TTSEngine:
@@ -95,7 +64,7 @@ class TTSEngine:
     When language is Russian and tts.russian_clone_engine is "espeech" (the
     default), clone voices use local ESpeech, which ignores instruct. With
     "qwen" they use the Qwen Base model like other languages, and local Qwen
-    clones receive each line's instruct.
+    clones receive each line's instruct (see clone_instruct_mode).
 
     Models and clients are lazily initialized on first use.
     """
@@ -110,6 +79,11 @@ class TTSEngine:
         # Language setting (passed to Qwen3-TTS)
         self._language = tts_config.get("language", "English")
         self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "espeech")).strip().lower()
+        self._clone_instruct_mode = str(tts_config.get("clone_instruct_mode", "line_and_traits"))
+        if self._clone_instruct_mode not in CLONE_INSTRUCT_MODES:
+            raise ValueError(f"tts.clone_instruct_mode must be one of {', '.join(CLONE_INSTRUCT_MODES)}")
+        # Ceiling on generated codec tokens per line (local Qwen custom, clone and LoRA voices).
+        self._max_new_tokens = max(256, int(tts_config.get("max_new_tokens", 2048)))
 
         # Sub-batching config
         self._sub_batch_enabled = tts_config.get("sub_batch_enabled", True)
@@ -145,9 +119,13 @@ class TTSEngine:
     def _is_russian_tts(self):
         return str(self._language or "").strip().lower() == "russian"
 
+    def _clone_engine(self):
+        return clone_engine_name({"language": self._language, "mode": self._mode,
+                                  "russian_clone_engine": self._russian_clone_engine})
+
     def _prefer_espeech_clone(self):
         """Russian clone voices use local ESpeech unless the config selects Qwen."""
-        return self._is_russian_tts() and self._russian_clone_engine == "espeech"
+        return self._clone_engine() == "espeech"
 
     def max_clone_ref_seconds(self):
         """Longest usable reference clip for clone voices, or None for no limit."""
@@ -214,7 +192,7 @@ class TTSEngine:
 
     def _estimate_max_batch_size(self, model, clone_prompt_tokens=0,
                                 ref_text_chars=0, max_text_chars=0,
-                                max_new_tokens=2048):
+                                max_new_tokens=None):
         """Estimate how many sequences fit in free VRAM based on KV cache math.
 
         Uses the talker's architecture (num_layers, num_kv_heads, head_dim) to
@@ -227,6 +205,7 @@ class TTSEngine:
         import torch
         if not torch.cuda.is_available():
             return 9999
+        max_new_tokens = max_new_tokens or self._max_new_tokens
 
         try:
             config = model.model.talker.config
@@ -611,16 +590,15 @@ class TTSEngine:
             dtype = torch.bfloat16 if "cuda" in device else torch.float32
 
             self._unload_other_qwen_models(keep="_local_clone_model")
-            print(f"Loading Qwen3-TTS Base model (voice cloning) on {device} ({dtype})...")
+            model_id = QWEN_BASE_MODEL
+            print(f"Loading {model_id} (voice cloning) on {device} ({dtype})...")
             load_kwargs = {"dtype": dtype}
             if device != "cpu":
                 load_kwargs["device_map"] = device
-            self._local_clone_model = self._load_model(
-                Qwen3TTSModel, "Qwen/Qwen3-TTS-12Hz-1.7B-Base", load_kwargs,
-            )
+            self._local_clone_model = self._load_model(Qwen3TTSModel, model_id, load_kwargs)
             if self._compile_codec_enabled:
                 self._compile_codec(self._local_clone_model)
-            print("Base model (voice cloning) loaded.")
+            print("Voice cloning model loaded.")
             return self._local_clone_model
 
     def _init_local_design(self):
@@ -691,7 +669,7 @@ class TTSEngine:
                 load_kwargs["device_map"] = device
 
             model = self._load_model(
-                Qwen3TTSModel, "Qwen/Qwen3-TTS-12Hz-1.7B-Base", load_kwargs,
+                Qwen3TTSModel, QWEN_BASE_MODEL, load_kwargs,
             )
 
             # Wrap the talker with the LoRA adapter
@@ -761,6 +739,23 @@ class TTSEngine:
             else:
                 instruct_ids.append(None)
         return instruct_ids
+
+    def _clone_instructs(self, instructs, voice_data):
+        """(instructs, character_style) for a local Qwen clone voice under clone_instruct_mode."""
+        if self._clone_instruct_mode == "reference_only":
+            return [""] * len(instructs), ""
+        if self._clone_instruct_mode == "line_only":
+            return list(instructs), ""
+        return list(instructs), self._character_style(voice_data)
+
+    def _cut_off(self, seconds):
+        """True if a clip this long hit the max_new_tokens ceiling (its end is missing)."""
+        return seconds >= CUT_OFF_SHARE * self._max_new_tokens / CODEC_TOKENS_PER_SECOND
+
+    def _cut_off_message(self, seconds):
+        return (f"audio stopped at the max_new_tokens limit ({seconds:.0f}s, max_new_tokens="
+                f"{self._max_new_tokens}); the end of the line is missing. Split the line or raise "
+                f"Max New Tokens in Setup")
 
     @staticmethod
     def _character_style(voice_data):
@@ -1057,7 +1052,7 @@ class TTSEngine:
                 text=text,
                 voice_clone_prompt=prompt,
                 non_streaming_mode=True,
-                max_new_tokens=2048,
+                max_new_tokens=self._max_new_tokens,
                 **gen_extra,
             )
             gen_time = time.time() - t_start
@@ -1070,6 +1065,9 @@ class TTSEngine:
             duration = len(audio) / sr
             rtf = duration / gen_time if gen_time > 0 else 0
             print(f"TTS [local lora] done: {gen_time:.1f}s -> {duration:.1f}s audio ({rtf:.2f}x real-time)")
+            if self._cut_off(duration):
+                print(f"Error: {self._cut_off_message(duration)}")
+                return False
             self._save_wav(audio, sr, output_path)
             return True
 
@@ -1091,10 +1089,12 @@ class TTSEngine:
             chunks: List of dicts with 'text', 'instruct', 'speaker', 'index' keys
             voice_config: Voice configuration dict
             output_dir: Directory to save output files
-            batch_seed: Single seed for all generations (-1 for random)
+            batch_seed: Single seed for all generations; -1 uses each voice's own seed
+                (local clone, LoRA and ESpeech voices) or a random one
 
         Returns:
-            dict with 'completed' (list of indices) and 'failed' (list of (index, error) tuples)
+            dict with 'completed' (list of indices) and 'failed' (list of (index, error) tuples).
+            Every chunk is in exactly one of the two lists.
         """
         results = {"completed": [], "failed": []}
 
@@ -1139,9 +1139,9 @@ class TTSEngine:
         # Process clone voice chunks (batched by speaker in local mode)
         if clone_chunks:
             if self._prefer_espeech_clone():
-                batch_results = self._espeech_batch_clone(clone_chunks, voice_config, output_dir)
+                batch_results = self._espeech_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
             elif self._mode == "local":
-                batch_results = self._local_batch_clone(clone_chunks, voice_config, output_dir)
+                batch_results = self._local_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
             else:
                 batch_results = {"completed": [], "failed": []}
                 for chunk in clone_chunks:
@@ -1165,7 +1165,7 @@ class TTSEngine:
         # Process LoRA voice chunks (batched by adapter in local mode)
         if lora_chunks:
             if self._mode == "local":
-                batch_results = self._local_batch_lora(lora_chunks, voice_config, output_dir)
+                batch_results = self._local_batch_lora(lora_chunks, voice_config, output_dir, batch_seed)
             else:
                 batch_results = {"completed": [], "failed": []}
                 for chunk in lora_chunks:
@@ -1249,7 +1249,7 @@ class TTSEngine:
                 speaker=voice,
                 instruct=instruct,
                 non_streaming_mode=True,
-                max_new_tokens=2048,
+                max_new_tokens=self._max_new_tokens,
             )
             gen_time = time.time() - t_start
 
@@ -1262,6 +1262,9 @@ class TTSEngine:
             duration = len(audio) / sr
             rtf = duration / gen_time if gen_time > 0 else 0
             print(f"TTS [local] done: {gen_time:.1f}s -> {duration:.1f}s audio ({rtf:.2f}x real-time)")
+            if self._cut_off(duration):
+                print(f"Error: {self._cut_off_message(duration)}")
+                return False
             self._save_wav(audio, sr, output_path)
             return True
 
@@ -1292,7 +1295,8 @@ class TTSEngine:
             model = self._init_local_clone()
 
             gen_extra = {}
-            instruct_ids = self._style_instruct_ids(model, [instruct_text], self._character_style(voice_data))
+            instructs, style = self._clone_instructs([instruct_text], voice_data)
+            instruct_ids = self._style_instruct_ids(model, instructs, style)
             if instruct_ids[0] is not None:
                 gen_extra["instruct_ids"] = instruct_ids
 
@@ -1305,7 +1309,7 @@ class TTSEngine:
                 language=self._language,
                 voice_clone_prompt=prompt,
                 non_streaming_mode=True,
-                max_new_tokens=2048,
+                max_new_tokens=self._max_new_tokens,
                 **gen_extra,
             )
             gen_time = time.time() - t_start
@@ -1318,6 +1322,9 @@ class TTSEngine:
             duration = len(audio) / sr
             rtf = duration / gen_time if gen_time > 0 else 0
             print(f"TTS [local clone] done: {gen_time:.1f}s -> {duration:.1f}s audio ({rtf:.2f}x real-time)")
+            if self._cut_off(duration):
+                print(f"Error: {self._cut_off_message(duration)}")
+                return False
             self._save_wav(audio, sr, output_path)
             return True
 
@@ -1412,39 +1419,21 @@ class TTSEngine:
                   f"({sb_chars} chars, {len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
 
             try:
-                if batch_seed >= 0:
-                    torch.manual_seed(batch_seed)
+                def generate(positions, sb_texts=sb_texts, sb_speakers=sb_speakers, sb_instructs=sb_instructs):
+                    if batch_seed >= 0:
+                        torch.manual_seed(batch_seed)
+                    return model.generate_custom_voice(
+                        text=[sb_texts[p] for p in positions],
+                        language=[self._language] * len(positions),
+                        speaker=[sb_speakers[p] for p in positions],
+                        instruct=[sb_instructs[p] for p in positions],
+                        non_streaming_mode=True,
+                        max_new_tokens=self._max_new_tokens,
+                    )
 
                 t_start = time.time()
-                wavs_list, sr = model.generate_custom_voice(
-                    text=sb_texts,
-                    language=[self._language] * len(sb_texts),
-                    speaker=sb_speakers,
-                    instruct=sb_instructs,
-                    non_streaming_mode=True,
-                    max_new_tokens=2048,
-                )
+                sb_audio_duration = self._run_sub_batch(generate, sb_indices, output_dir, results)
                 gen_time = time.time() - t_start
-
-                if wavs_list is None:
-                    for idx in sb_indices:
-                        results["failed"].append((idx, "Batch returned None"))
-                    continue
-
-                sb_audio_duration = 0.0
-                for i, (wav, idx) in enumerate(zip(wavs_list, sb_indices)):
-                    try:
-                        output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
-                        audio = self._concat_audio(wav)
-                        self._save_wav(audio, sr, output_path)
-                        results["completed"].append(idx)
-                        duration = len(audio) / sr
-                        sb_audio_duration += duration
-                        print(f"    Chunk {idx} saved: {os.path.getsize(output_path)} bytes ({duration:.1f}s audio)")
-                    except Exception as e:
-                        print(f"    Error saving chunk {idx}: {e}")
-                        results["failed"].append((idx, str(e)))
-
                 total_audio_duration += sb_audio_duration
                 sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
                 print(f"  Sub-batch {sb_idx+1} done: {gen_time:.1f}s -> {sb_audio_duration:.1f}s audio ({sb_rtf:.2f}x RT)")
@@ -1465,7 +1454,53 @@ class TTSEngine:
 
         return results
 
-    def _espeech_batch_clone(self, chunks, voice_config, output_dir):
+    def _save_batch_wav(self, wav, sr, idx, output_dir, results):
+        """Save one batch result as temp_batch_{idx}.wav; returns its seconds (0 on failure)."""
+        try:
+            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
+            audio = self._concat_audio(wav)
+            seconds = len(audio) / sr
+            if self._cut_off(seconds):
+                print(f"    Chunk {idx}: {self._cut_off_message(seconds)}")
+                results["failed"].append((idx, self._cut_off_message(seconds)))
+                return 0.0
+            self._save_wav(audio, sr, output_path)
+            results["completed"].append(idx)
+            return seconds
+        except Exception as e:
+            print(f"    Error saving chunk {idx}: {e}")
+            results["failed"].append((idx, str(e)))
+            return 0.0
+
+    def _run_sub_batch(self, generate, sb_indices, output_dir, results):
+        """Run one sub-batch and save one clip per request; returns seconds of audio.
+
+        generate(positions) renders the sub-batch items at those positions and
+        returns (wavs, sample_rate). A model reply that does not hold exactly one
+        waveform per request cannot be matched to its requests, so those items
+        are rendered again one at a time; an item still without a waveform fails.
+        """
+        wavs_list, sr = generate(list(range(len(sb_indices))))
+        if wavs_list is not None and len(wavs_list) == len(sb_indices):
+            return sum(self._save_batch_wav(wav, sr, idx, output_dir, results)
+                       for wav, idx in zip(wavs_list, sb_indices))
+        got = "no" if wavs_list is None else len(wavs_list)
+        print(f"    Model returned {got} waveform(s) for {len(sb_indices)} requests; "
+              f"rendering them one at a time")
+        seconds = 0.0
+        for pos, idx in enumerate(sb_indices):
+            try:
+                wavs_one, sr_one = generate([pos])
+            except Exception as e:
+                results["failed"].append((idx, f"Single retry error: {e}"))
+                continue
+            if wavs_one is None or len(wavs_one) != 1:
+                results["failed"].append((idx, "Model returned no waveform for this line"))
+                continue
+            seconds += self._save_batch_wav(wavs_one[0], sr_one, idx, output_dir, results)
+        return seconds
+
+    def _espeech_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1):
         """Batch ESpeech clone generation, grouped by speaker.
 
         Chunks sharing a speaker share one reference voice, so their text
@@ -1495,7 +1530,7 @@ class TTSEngine:
                     ref_audio_path=ref_audio_path,
                     ref_text=ref_text,
                     output_paths=output_paths,
-                    seed=int(voice_data.get("seed", -1)),
+                    seed=effective_seed(batch_seed, voice_data),
                     plan_sub_batches=self._build_sub_batches,
                 )
                 print(f"  Speaker '{speaker}': {len(group)} chunks in {time.time() - t_start:.1f}s")
@@ -1513,7 +1548,7 @@ class TTSEngine:
             self._clear_gpu_cache()
         return results
 
-    def _local_batch_clone(self, chunks, voice_config, output_dir):
+    def _local_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1):
         """Batch generate clone voices, grouped by speaker.
 
         Chunks sharing the same speaker (same reference audio) are batched
@@ -1552,7 +1587,7 @@ class TTSEngine:
                 self._warmup_model(model, voice_clone_prompt=prompt)
                 self._warmup_needed = False
 
-            character_style = self._character_style(voice_config.get(speaker, {}))
+            seed = effective_seed(batch_seed, voice_config.get(speaker, {}))
             texts = [c["text"] for c in group]
             instructs_raw = [c.get("instruct", "") for c in group]
             indices = [c["index"] for c in group]
@@ -1583,40 +1618,27 @@ class TTSEngine:
                       f"({len(sb_texts[0])}-{len(sb_texts[-1])} chars/chunk)")
 
                 try:
-                    instruct_ids = self._style_instruct_ids(model, sb_instructs, character_style)
-                    gen_extra = {}
-                    if any(iid is not None for iid in instruct_ids):
-                        gen_extra["instruct_ids"] = instruct_ids
+                    instructs, style = self._clone_instructs(sb_instructs, voice_config.get(speaker, {}))
+                    instruct_ids = self._style_instruct_ids(model, instructs, style)
+
+                    def generate(positions, sb_texts=sb_texts, instruct_ids=instruct_ids, prompt=prompt, seed=seed):
+                        gen_extra = {}
+                        if any(instruct_ids[p] is not None for p in positions):
+                            gen_extra["instruct_ids"] = [instruct_ids[p] for p in positions]
+                        if seed >= 0:
+                            torch.manual_seed(seed)
+                        return model.generate_voice_clone(
+                            text=[sb_texts[p] for p in positions],
+                            language=[self._language] * len(positions),
+                            voice_clone_prompt=prompt,
+                            non_streaming_mode=True,
+                            max_new_tokens=self._max_new_tokens,
+                            **gen_extra,
+                        )
 
                     t_start = time.time()
-                    wavs_list, sr = model.generate_voice_clone(
-                        text=sb_texts,
-                        language=[self._language] * len(sb_texts),
-                        voice_clone_prompt=prompt,
-                        non_streaming_mode=True,
-                        max_new_tokens=2048,
-                        **gen_extra,
-                    )
+                    sb_audio_duration = self._run_sub_batch(generate, sb_indices, output_dir, results)
                     gen_time = time.time() - t_start
-
-                    if wavs_list is None:
-                        for idx in sb_indices:
-                            results["failed"].append((idx, "Batch returned None"))
-                        continue
-
-                    sb_audio_duration = 0.0
-                    for wav, idx in zip(wavs_list, sb_indices):
-                        try:
-                            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
-                            audio = self._concat_audio(wav)
-                            self._save_wav(audio, sr, output_path)
-                            results["completed"].append(idx)
-                            duration = len(audio) / sr
-                            sb_audio_duration += duration
-                        except Exception as e:
-                            print(f"    Error saving chunk {idx}: {e}")
-                            results["failed"].append((idx, str(e)))
-
                     total_audio_duration += sb_audio_duration
                     sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
                     print(f"  Sub-batch {sb_idx+1} done: {gen_time:.1f}s -> {sb_audio_duration:.1f}s audio ({sb_rtf:.2f}x RT)")
@@ -1636,7 +1658,7 @@ class TTSEngine:
 
         return results
 
-    def _local_batch_lora(self, chunks, voice_config, output_dir):
+    def _local_batch_lora(self, chunks, voice_config, output_dir, batch_seed=-1):
         """Batch generate LoRA voices, grouped by adapter.
 
         Chunks sharing the same adapter are batched together through
@@ -1721,6 +1743,7 @@ class TTSEngine:
                 self._warmup_needed = False
 
             character_style = self._character_style(voice_data)
+            seed = effective_seed(batch_seed, voice_data)
 
             texts = [c["text"] for c in group]
             instructs_raw = [c.get("instruct", "") for c in group]
@@ -1755,38 +1778,23 @@ class TTSEngine:
                     # Build instruct_ids list for this sub-batch
                     instruct_ids = self._style_instruct_ids(model, sb_instructs, character_style)
 
-                    gen_extra = {}
-                    if any(iid is not None for iid in instruct_ids):
-                        gen_extra["instruct_ids"] = instruct_ids
+                    def generate(positions, sb_texts=sb_texts, instruct_ids=instruct_ids, prompt=prompt, seed=seed):
+                        gen_extra = {}
+                        if any(instruct_ids[p] is not None for p in positions):
+                            gen_extra["instruct_ids"] = [instruct_ids[p] for p in positions]
+                        if seed >= 0:
+                            torch.manual_seed(seed)
+                        return model.generate_voice_clone(
+                            text=[sb_texts[p] for p in positions],
+                            voice_clone_prompt=prompt,
+                            non_streaming_mode=True,
+                            max_new_tokens=self._max_new_tokens,
+                            **gen_extra,
+                        )
 
                     t_start = time.time()
-                    wavs_list, sr = model.generate_voice_clone(
-                        text=sb_texts,
-                        voice_clone_prompt=prompt,
-                        non_streaming_mode=True,
-                        max_new_tokens=2048,
-                        **gen_extra,
-                    )
+                    sb_audio_duration = self._run_sub_batch(generate, sb_indices, output_dir, results)
                     gen_time = time.time() - t_start
-
-                    if wavs_list is None:
-                        for idx in sb_indices:
-                            results["failed"].append((idx, "Batch returned None"))
-                        continue
-
-                    sb_audio_duration = 0.0
-                    for wav, idx in zip(wavs_list, sb_indices):
-                        try:
-                            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
-                            audio = self._concat_audio(wav)
-                            self._save_wav(audio, sr, output_path)
-                            results["completed"].append(idx)
-                            duration = len(audio) / sr
-                            sb_audio_duration += duration
-                        except Exception as e:
-                            print(f"    Error saving chunk {idx}: {e}")
-                            results["failed"].append((idx, str(e)))
-
                     total_audio_duration += sb_audio_duration
                     sb_rtf = sb_audio_duration / gen_time if gen_time > 0 else 0
                     print(f"  Sub-batch {sb_idx+1} done: {gen_time:.1f}s -> {sb_audio_duration:.1f}s audio ({sb_rtf:.2f}x RT)")

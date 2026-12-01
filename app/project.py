@@ -4,15 +4,19 @@ import shutil
 import subprocess
 import threading
 import zipfile
-import io
 import re
 import time
+import uuid
+import hashlib
 import logging
+import tempfile
+import numpy as np
+import soundfile as sf
 from utils import atomic_json_write
+from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
-    combine_audio_with_pauses,
-    compute_timeline,
+    clone_engine_name,
     sanitize_filename,
     DEFAULT_PAUSE_MS,
     SAME_SPEAKER_PAUSE_MS
@@ -20,6 +24,13 @@ from tts import (
 from pydub import AudioSegment
 
 MAX_CHUNK_CHARS = 500
+# CLAUDE CODE: Default silence after the chunk before a scene break; config tts.pause_scene_break_ms.
+SCENE_BREAK_PAUSE_MS = 1500
+
+# Voice config fields that change how a clip sounds; part of each clip's render signature.
+_VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
+                           "ref_text", "adapter_id", "adapter_path", "description")
+
 
 def get_speaker(entry):
     """Get speaker from entry, checking both 'speaker' and 'type' fields."""
@@ -37,6 +48,28 @@ def _is_structural_text(text):
     return False
 
 
+def split_long_text(text, max_chars=MAX_CHUNK_CHARS):
+    """Split `text` into pieces of at most max_chars, preferring sentence ends,
+    then clause punctuation, then spaces. Text without any of them is cut hard."""
+    text = text.strip()
+    pieces = []
+    while len(text) > max_chars:
+        window = text[:max_chars + 1]
+        cut = -1
+        for pattern in (r"[.!?…][\"'»”)]*\s", r"[,;:–—]\s", r"\s"):
+            matches = list(re.finditer(pattern, window))
+            if matches:
+                cut = matches[-1].end()
+                break
+        if cut <= 0:
+            cut = max_chars
+        pieces.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        pieces.append(text)
+    return pieces
+
+
 def _make_chunk(speaker, text, instruct, pause_after=None):
     """Build a chunk dict, omitting pause_after when None for clean JSON."""
     chunk = {"speaker": speaker, "text": text, "instruct": instruct}
@@ -46,48 +79,67 @@ def _make_chunk(speaker, text, instruct, pause_after=None):
 
 
 def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS):
-    """Group consecutive entries by same speaker into chunks up to max_chars"""
-    if not script_entries:
-        return []
+    """Group consecutive entries by same speaker into chunks up to max_chars.
 
+    An entry longer than max_chars is split at sentence or clause boundaries.
+    A scene break record ends the current chunk and sets scene_break_after on
+    it; a heading record becomes its own chunk with "heading": true. Text is
+    never merged across either.
+    """
     chunks = []
-    current_speaker = get_speaker(script_entries[0])
-    current_text = script_entries[0].get("text", "")
-    current_instruct = script_entries[0].get("instruct", "")
-    current_pause_after = script_entries[0].get("pause_after")
+    current = None
 
-    for entry in script_entries[1:]:
+    def flush():
+        nonlocal current
+        if current is not None:
+            chunks.append(current)
+            current = None
+
+    for entry in script_entries:
+        structure = entry.get("structure")
+        if structure == SCENE_BREAK:
+            flush()
+            if chunks:
+                chunks[-1]["scene_break_after"] = True
+            continue
+        if structure == HEADING:
+            flush()
+            heading = _make_chunk(get_speaker(entry), entry.get("text", ""), entry.get("instruct", ""))
+            heading["heading"] = True
+            chunks.append(heading)
+            continue
+
         speaker = get_speaker(entry)
-        text = entry.get("text", "")
         instruct = entry.get("instruct", "")
-
-        # Don't merge structural text (titles, chapter headings, dedications)
-        if (speaker == current_speaker and instruct == current_instruct
-                and not _is_structural_text(current_text)
-                and not _is_structural_text(text)):
-            combined = current_text + " " + text
-            if len(combined) <= max_chars:
-                current_text = combined
+        pieces = split_long_text(entry.get("text", ""), max_chars) or [""]
+        for n, text in enumerate(pieces):
+            # Only the last piece of an entry carries the entry's pause_after.
+            pause_after = entry.get("pause_after") if n == len(pieces) - 1 else None
+            # Don't merge structural text (titles, chapter headings, dedications)
+            if (current is not None and speaker == current["speaker"] and instruct == current["instruct"]
+                    and not _is_structural_text(current["text"]) and not _is_structural_text(text)
+                    and len(current["text"]) + 1 + len(text) <= max_chars):
+                current["text"] = current["text"] + " " + text
                 # Last merged entry's pause_after wins
-                current_pause_after = entry.get("pause_after", current_pause_after)
+                if pause_after is not None:
+                    current["pause_after"] = pause_after
             else:
-                chunks.append(_make_chunk(current_speaker, current_text, current_instruct, current_pause_after))
-                current_text = text
-                current_instruct = instruct
-                current_pause_after = entry.get("pause_after")
-        else:
-            chunks.append(_make_chunk(current_speaker, current_text, current_instruct, current_pause_after))
-            current_speaker = speaker
-            current_text = text
-            current_instruct = instruct
-            current_pause_after = entry.get("pause_after")
-
-    # Don't forget the last chunk
-    chunks.append(_make_chunk(current_speaker, current_text, current_instruct, current_pause_after))
-
+                flush()
+                current = _make_chunk(speaker, text, instruct, pause_after)
+    flush()
     return chunks
 
+
+def _new_uid():
+    return uuid.uuid4().hex[:12]
+
+
 logger = logging.getLogger(__name__)
+
+
+class ExportBlocked(Exception):
+    """Some spoken chunks have no matching, decodable audio."""
+
 
 class ProjectManager:
     def __init__(self, root_dir):
@@ -133,11 +185,34 @@ class ProjectManager:
         except Exception:
             return {}
 
+    def _load_voice_config(self):
+        if os.path.exists(self.voice_config_path):
+            with open(self.voice_config_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {}
+
+    def _read_chunks(self):
+        with open(self.chunks_path, "r", encoding="utf-8") as f:
+            chunks = json.load(f)
+        # CLAUDE CODE: "uid" is a chunk's permanent identity (audio file names,
+        # render results); "id" is only its current row position. Chunks that
+        # arrive without a unique uid (restored or older files) get one here.
+        seen = set()
+        changed = False
+        for chunk in chunks:
+            if not chunk.get("uid") or chunk["uid"] in seen:
+                chunk["uid"] = _new_uid()
+                changed = True
+            seen.add(chunk["uid"])
+        if changed:
+            atomic_json_write(chunks, self.chunks_path)
+        return chunks
+
     def load_chunks(self):
         if os.path.exists(self.chunks_path):
             try:
-                with open(self.chunks_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                with self._chunks_lock:
+                    return self._read_chunks()
             except (json.JSONDecodeError, ValueError) as e:
                 print(f"WARNING: chunks.json is corrupted ({e}). Regenerating from script...")
                 os.remove(self.chunks_path)
@@ -151,10 +226,12 @@ class ProjectManager:
                 print(f"WARNING: annotated_script.json is also corrupted ({e}). Starting with empty chunks.")
                 return []
 
-            chunks = group_into_chunks(script)
+            max_chars = int(self._load_tts_config().get("max_chunk_chars", MAX_CHUNK_CHARS))
+            chunks = group_into_chunks(script, max_chars=max(50, max_chars))
 
             # Initialize chunk status
             for i, chunk in enumerate(chunks):
+                chunk["uid"] = _new_uid()
                 chunk["id"] = i
                 chunk["status"] = "pending" # pending, generating, done, error
                 chunk["audio_path"] = None
@@ -194,37 +271,39 @@ class ProjectManager:
         with self._chunks_lock:
             atomic_json_write(chunks, self.chunks_path)
 
-    def _update_chunk_fields(self, index, **fields):
-        """Atomically update fields on a single chunk (thread-safe read-modify-write).
+    def _update_chunks_by_uid(self, updates):
+        """Apply {uid: fields} to chunks.json in one locked read-modify-write.
 
-        Unlike load_chunks() + modify + save_chunks(), this holds the lock for the
-        entire read-modify-write cycle, preventing concurrent threads from
-        overwriting each other's updates.
+        Chunks are found by uid, so rows inserted or deleted meanwhile do not
+        receive another row's result. Returns the uids that no longer exist.
         """
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
-                return None
-            with open(self.chunks_path, "r", encoding="utf-8") as f:
-                chunks = json.load(f)
-            if not (0 <= index < len(chunks)):
-                return None
-            chunks[index].update(fields)
+                return set(updates)
+            chunks = self._read_chunks()
+            by_uid = {c["uid"]: c for c in chunks}
+            missing = set()
+            for uid, fields in updates.items():
+                if uid in by_uid:
+                    by_uid[uid].update(fields)
+                else:
+                    missing.add(uid)
             atomic_json_write(chunks, self.chunks_path)
-            return chunks[index]
+            return missing
 
     def insert_chunk(self, after_index):
         """Insert an empty chunk after the given index. Returns the new chunk list."""
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return None
-            with open(self.chunks_path, "r", encoding="utf-8") as f:
-                chunks = json.load(f)
+            chunks = self._read_chunks()
             if not (0 <= after_index < len(chunks)):
                 return None
 
             # Copy speaker from the row we're splitting from
             source = chunks[after_index]
             new_chunk = {
+                "uid": _new_uid(),
                 "id": after_index + 1,
                 "speaker": source.get("speaker", "NARRATOR"),
                 "text": "",
@@ -246,8 +325,7 @@ class ProjectManager:
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return None
-            with open(self.chunks_path, "r", encoding="utf-8") as f:
-                chunks = json.load(f)
+            chunks = self._read_chunks()
             if not (0 <= index < len(chunks)):
                 return None
             if len(chunks) <= 1:
@@ -267,10 +345,12 @@ class ProjectManager:
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
                 return None
-            with open(self.chunks_path, "r", encoding="utf-8") as f:
-                chunks = json.load(f)
+            chunks = self._read_chunks()
 
             at_index = max(0, min(at_index, len(chunks)))
+            chunk_data = dict(chunk_data)
+            if not chunk_data.get("uid") or any(c["uid"] == chunk_data["uid"] for c in chunks):
+                chunk_data["uid"] = _new_uid()
             chunks.insert(at_index, chunk_data)
 
             # Re-number all IDs
@@ -304,337 +384,373 @@ class ProjectManager:
             return chunk
         return None
 
+    # --- Render provenance ---------------------------------------------------
+
+    def render_signature(self, chunk, voice_config, tts_cfg):
+        """Hash of everything that decides how a chunk's clip sounds: its text,
+        instruct and canonical speaker, that speaker's voice settings and
+        reference files, and the engine that renders that voice type."""
+        canonical = self._resolve_alias(chunk.get("speaker", ""), voice_config)
+        voice = voice_config.get(canonical, {})
+        voice_type = voice.get("type", "custom")
+        engine = {"mode": tts_cfg.get("mode", "external"), "language": tts_cfg.get("language", "English")}
+        if voice_type == "clone":
+            engine["clone_engine"] = clone_engine_name(tts_cfg)
+            if engine["clone_engine"] == "qwen":
+                engine["clone_instruct_mode"] = tts_cfg.get("clone_instruct_mode", "line_and_traits")
+        if engine["mode"] != "local":
+            engine["url"] = tts_cfg.get("url")
+        files = {}
+        for key in ("ref_audio", "adapter_path"):
+            path = voice.get(key)
+            if path:
+                full = path if os.path.isabs(path) else os.path.join(self.root_dir, path)
+                try:
+                    st = os.stat(full)
+                    files[key] = [st.st_mtime_ns, st.st_size]
+                except OSError:
+                    files[key] = None
+        payload = {
+            "text": chunk.get("text", ""),
+            "instruct": chunk.get("instruct", ""),
+            "speaker": canonical,
+            "voice": {k: voice.get(k) for k in _VOICE_SIGNATURE_FIELDS},
+            "files": files,
+            "engine": engine,
+        }
+        return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    def refresh_stale(self):
+        """Mark done chunks whose clip no longer matches their current text,
+        voice or engine as pending (the old audio stays until re-rendered).
+        Returns the chunk list."""
+        if not os.path.exists(self.chunks_path):
+            return self.load_chunks()
+        voice_config = self._load_voice_config()
+        tts_cfg = self._load_tts_config()
+        with self._chunks_lock:
+            chunks = self._read_chunks()
+            changed = False
+            for chunk in chunks:
+                if chunk.get("status") == "done" and \
+                        chunk.get("render_sig") != self.render_signature(chunk, voice_config, tts_cfg):
+                    chunk["status"] = "pending"
+                    changed = True
+            if changed:
+                atomic_json_write(chunks, self.chunks_path)
+            return chunks
+
+    def _store_clip(self, temp_path, uid, speaker):
+        """Move a rendered WAV into voicelines/ under the chunk's uid; returns its relative path.
+
+        Clips stay WAV (lossless) and are encoded once, when the book is merged."""
+        filename = f"voiceline_{uid}_{sanitize_filename(speaker)}.wav"
+        dest = os.path.join(self.voicelines_dir, filename)
+        for attempt in range(3):
+            try:
+                os.replace(temp_path, dest)
+                break
+            except OSError:
+                # May be briefly locked on Windows; fall back to a copy on the last try.
+                if attempt == 2:
+                    shutil.copy(temp_path, dest)
+                else:
+                    time.sleep(0.1 * (attempt + 1))
+        return f"voicelines/{filename}"
+
     def generate_chunk_audio(self, index):
         chunks = self.load_chunks()
         if not (0 <= index < len(chunks)):
             return False, "Invalid chunk index"
 
         chunk = chunks[index]
-        self._update_chunk_fields(index, status="generating")
+        uid = chunk["uid"]
+        self._update_chunks_by_uid({uid: {"status": "generating"}})
 
         try:
             engine = self.get_engine()
             if not engine:
-                self._update_chunk_fields(index, status="error")
+                self._update_chunks_by_uid({uid: {"status": "error"}})
                 return False, "TTS engine not initialized"
 
-            # Load voice config
-            voice_config = {}
-            if os.path.exists(self.voice_config_path):
-                with open(self.voice_config_path, "r", encoding="utf-8") as f:
-                    voice_config = json.load(f)
+            voice_config = self._load_voice_config()
+            render_sig = self.render_signature(chunk, voice_config, self._load_tts_config())
 
             speaker = chunk["speaker"]
             # Resolve aliases to canonical speaker used for TTS
             canonical_speaker = self._resolve_alias(speaker, voice_config)
             if canonical_speaker != speaker:
                 print(f"Resolving alias: '{speaker}' -> '{canonical_speaker}'")
-            speaker_to_use = canonical_speaker
             text = chunk["text"]
             instruct = chunk.get("instruct", "")
 
             print(f"Generating chunk {index}: speaker={speaker}, instruct='{instruct}', text='{text[:50]}...'")
 
             # Generate to temp file (unique per chunk for parallel processing)
-            temp_path = os.path.join(self.root_dir, f"temp_chunk_{index}.wav")
+            temp_path = os.path.join(self.root_dir, f"temp_chunk_{uid}.wav")
 
             # Pass canonical speaker to the TTS engine so it uses the aliased config
-            success = engine.generate_voice(text, instruct, speaker_to_use, voice_config, temp_path)
-
-            if success:
-                # Check file size
-                if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-                     self._update_chunk_fields(index, status="error")
-                     return False, "Generated audio file is missing or empty"
-
-                print(f"Generated WAV size: {os.path.getsize(temp_path)} bytes")
-
-                # Try to convert to mp3, fallback to wav if ffmpeg missing
-                filename_base = f"voiceline_{index+1:04d}_{sanitize_filename(speaker_to_use)}"
-                audio_path = None
-
-                try:
-                    segment = AudioSegment.from_wav(temp_path)
-
-                    if len(segment) == 0:
-                         self._update_chunk_fields(index, status="error")
-                         return False, "Generated audio has 0 duration"
-
-                    mp3_filename = f"{filename_base}.mp3"
-                    mp3_filepath = os.path.join(self.voicelines_dir, mp3_filename)
-
-                    # This might fail if ffmpeg is missing or lacks MP3 encoder
-                    segment.export(mp3_filepath, format="mp3")
-
-                    # Validate: conda ffmpeg often lacks libmp3lame, producing
-                    # a tiny (~428 byte) header-only file without raising an error
-                    mp3_size = os.path.getsize(mp3_filepath) if os.path.exists(mp3_filepath) else 0
-                    if mp3_size < 1024:
-                        print(f"MP3 export produced invalid file ({mp3_size} bytes) — ffmpeg likely lacks MP3 encoder (libmp3lame). Falling back to WAV.")
-                        os.remove(mp3_filepath)
-                        raise RuntimeError("MP3 export produced invalid file")
-
-                    audio_path = f"voicelines/{mp3_filename}"
-
-                except Exception as e:
-                    if "invalid file" not in str(e).lower():
-                        print(f"MP3 conversion failed (ffmpeg missing?): {e}")
-                    # Fallback: copy WAV
-                    wav_filename = f"{filename_base}.wav"
-                    wav_filepath = os.path.join(self.voicelines_dir, wav_filename)
-                    shutil.copy(temp_path, wav_filepath)
-
-                    audio_path = f"voicelines/{wav_filename}"
-
-                self._update_chunk_fields(index, status="done", audio_path=audio_path)
-
-                # Cleanup with retry (may be locked by pydub/ffmpeg on Windows)
-                if os.path.exists(temp_path):
-                    for attempt in range(3):
-                        try:
-                            os.remove(temp_path)
-                            break
-                        except OSError:
-                            if attempt < 2:
-                                time.sleep(0.1 * (attempt + 1))
-                            else:
-                                print(f"Warning: Could not delete temp file {temp_path}")
-
-                return True, audio_path
-            else:
-                self._update_chunk_fields(index, status="error")
+            success = engine.generate_voice(text, instruct, canonical_speaker, voice_config, temp_path)
+            if not success:
+                self._update_chunks_by_uid({uid: {"status": "error"}})
                 return False, "Generation failed"
+            if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
+                self._update_chunks_by_uid({uid: {"status": "error"}})
+                return False, "Generated audio file is missing or empty"
+            if sf.info(temp_path).frames == 0:
+                os.remove(temp_path)
+                self._update_chunks_by_uid({uid: {"status": "error"}})
+                return False, "Generated audio has 0 duration"
+
+            audio_path = self._store_clip(temp_path, uid, canonical_speaker)
+            missing = self._update_chunks_by_uid(
+                {uid: {"status": "done", "audio_path": audio_path, "render_sig": render_sig}})
+            if missing:
+                return False, "Chunk was deleted while it was rendered"
+            return True, audio_path
 
         except Exception as e:
             try:
-                self._update_chunk_fields(index, status="error")
+                self._update_chunks_by_uid({uid: {"status": "error"}})
             except Exception as update_err:
                 print(f"Warning: Failed to update chunk {index} status to error: {update_err}")
             return False, str(e)
 
+    # --- Merge and export ----------------------------------------------------
+
     def _load_pause_defaults(self):
-        """Return (pause_between_speakers_ms, pause_same_speaker_ms) from config."""
+        """Return (pause_between_speakers_ms, pause_same_speaker_ms, pause_scene_break_ms) from config."""
         tts_cfg = self._load_tts_config()
         return (
             tts_cfg.get("pause_between_speakers_ms", DEFAULT_PAUSE_MS),
             tts_cfg.get("pause_same_speaker_ms", SAME_SPEAKER_PAUSE_MS),
+            tts_cfg.get("pause_scene_break_ms", SCENE_BREAK_PAUSE_MS),
         )
 
-    def _load_chunks_with_audio(self):
-        """Load chunks and pair each with its AudioSegment. Returns list of (chunk, segment)."""
-        chunks = self.load_chunks()
-        result = []
-        for chunk in chunks:
+    def export_plan(self):
+        """(spoken_chunks, problems) for an export.
+
+        Spoken chunks are all chunks with text. A problem is (chunk, reason) for
+        a spoken chunk without an up-to-date, existing clip.
+        """
+        chunks = self.refresh_stale()
+        spoken = [c for c in chunks if (c.get("text") or "").strip()]
+        problems = []
+        for chunk in spoken:
             path = chunk.get("audio_path")
-            if not path:
-                continue
-            full_path = os.path.join(self.root_dir, path)
-            if not os.path.exists(full_path):
-                continue
-            try:
-                segment = AudioSegment.from_file(full_path)
-                result.append((chunk, segment))
-            except Exception as e:
-                print(f"Error loading audio segment {path}: {e}")
-        return result
+            if chunk.get("status") != "done":
+                problems.append((chunk, "out of date" if path and chunk.get("status") == "pending"
+                                 else chunk.get("status") or "not rendered"))
+            elif not path or not os.path.exists(os.path.join(self.root_dir, path)):
+                problems.append((chunk, "audio file missing"))
+        return spoken, problems
 
-    def merge_audio(self):
-        chunks_with_audio = self._load_chunks_with_audio()
-        if not chunks_with_audio:
-            return False, "No audio segments found"
+    @staticmethod
+    def _problem_summary(problems, total):
+        rows = ", ".join(f"#{c.get('id', 0) + 1} ({why})" for c, why in problems[:10])
+        more = f" and {len(problems) - 10} more" if len(problems) > 10 else ""
+        return f"{len(problems)} of {total} lines have no up-to-date audio: {rows}{more}"
 
-        pause_ms, same_speaker_pause_ms = self._load_pause_defaults()
-        timeline = compute_timeline(chunks_with_audio, pause_ms, same_speaker_pause_ms)
+    def _write_timeline(self, chunks, wav_path, allow_partial, track_dir=None):
+        """Decode the clips of `chunks` one at a time and write them, with pauses,
+        to wav_path (and, with track_dir, to one track per speaker).
 
-        # Build final audio from timeline
-        audio_segments = [seg for _, seg, _ in timeline]
-        speakers = [chunk["speaker"] for chunk, _, _ in timeline]
-        pause_overrides = [chunk.get("pause_after") for chunk, _, _ in timeline]
+        Returns (timeline, problems, track_files): timeline is a list of (chunk,
+        start_ms, end_ms); problems lists chunks whose clip could not be decoded;
+        track_files maps each speaker to its track file, in order of first
+        appearance. Raises ExportBlocked on an undecodable clip unless allow_partial.
+        """
+        pause_ms, same_speaker_pause_ms, scene_pause_ms = self._load_pause_defaults()
+        timeline, problems = [], []
+        out = None
+        tracks = {}
+        rate = None
+        cursor = 0  # samples written to wav_path
+        prev = None
+        try:
+            for chunk in chunks:
+                full = os.path.join(self.root_dir, chunk["audio_path"])
+                try:
+                    segment = AudioSegment.from_file(full)
+                    if len(segment) == 0:
+                        raise ValueError("empty clip")
+                except Exception as e:
+                    if not allow_partial:
+                        raise ExportBlocked(f"Line #{chunk.get('id', 0) + 1}: cannot decode "
+                                            f"{chunk['audio_path']} ({e})")
+                    problems.append((chunk, "audio cannot be decoded"))
+                    continue
+                if rate is None:
+                    rate = segment.frame_rate
+                    out = sf.SoundFile(wav_path, "w", samplerate=rate, channels=1, subtype="PCM_16")
+                samples = np.frombuffer(
+                    segment.set_frame_rate(rate).set_channels(1).set_sample_width(2).raw_data, dtype=np.int16)
 
-        final_audio = combine_audio_with_pauses(
-            audio_segments, speakers, pause_ms, same_speaker_pause_ms, pause_overrides
-        )
-        output_filename = "cloned_audiobook.mp3"
-        output_path = os.path.join(self.root_dir, output_filename)
-        final_audio.export(output_path, format="mp3")
+                if prev is not None:
+                    if prev.get("pause_after") is not None:
+                        gap_ms = int(prev["pause_after"])
+                    elif prev.get("scene_break_after"):
+                        gap_ms = scene_pause_ms
+                    elif chunk["speaker"] == prev["speaker"]:
+                        gap_ms = same_speaker_pause_ms
+                    else:
+                        gap_ms = pause_ms
+                    _write_silence(out, rate * gap_ms // 1000)
+                    cursor += rate * gap_ms // 1000
 
-        return True, output_filename
+                start = cursor
+                out.write(samples)
+                cursor += len(samples)
+                timeline.append((chunk, start * 1000 // rate, cursor * 1000 // rate))
 
-    def export_audacity(self):
+                if track_dir is not None:
+                    speaker = chunk["speaker"]
+                    if speaker not in tracks:
+                        path = os.path.join(track_dir, f"{len(tracks):03d}.wav")
+                        tracks[speaker] = [sf.SoundFile(path, "w", samplerate=rate, channels=1,
+                                                        subtype="PCM_16"), 0, path]
+                    track = tracks[speaker]
+                    _write_silence(track[0], start - track[1])
+                    track[0].write(samples)
+                    track[1] = cursor
+                prev = chunk
+            for track in tracks.values():
+                _write_silence(track[0], cursor - track[1])
+        finally:
+            if out is not None:
+                out.close()
+            for track in tracks.values():
+                track[0].close()
+        if not timeline:
+            raise ExportBlocked("No decodable audio clips found")
+        return timeline, problems, {speaker: t[2] for speaker, t in tracks.items()}
+
+    def _prepare_export(self, allow_partial):
+        """Chunks to export, or ExportBlocked when audio is missing and not allow_partial.
+
+        Returns (chunks, problems, total_spoken)."""
+        spoken, problems = self.export_plan()
+        if not spoken:
+            raise ExportBlocked("The script has no lines")
+        if problems and not allow_partial:
+            raise ExportBlocked(self._problem_summary(problems, len(spoken)) +
+                                ". Render them (Render Pending) first, or merge a partial preview.")
+        missing = {id(c) for c, _ in problems}
+        return [c for c in spoken if id(c) not in missing], problems, len(spoken)
+
+    def _partial_note(self, problems, total):
+        if not problems:
+            return ""
+        return " PARTIAL PREVIEW: " + self._problem_summary(problems, total) + "."
+
+    def merge_audio(self, allow_partial=False):
+        """Write cloned_audiobook.mp3. Returns (success, message).
+
+        Fails unless every line with text has an up-to-date clip, except with
+        allow_partial, which merges what exists and says what is missing."""
+        try:
+            chunks, problems, total = self._prepare_export(allow_partial)
+            output_filename = "cloned_audiobook.mp3"
+            output_path = os.path.join(self.root_dir, output_filename)
+            with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
+                wav_path = os.path.join(tmp, "book.wav")
+                _, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial)
+                problems += decode_problems
+                tmp_mp3 = os.path.join(tmp, "book.mp3")
+                _run_ffmpeg(["-i", wav_path, "-c:a", "libmp3lame", "-b:a", "128k", tmp_mp3])
+                os.replace(tmp_mp3, output_path)
+        except ExportBlocked as e:
+            return False, str(e)
+        return True, output_filename + self._partial_note(problems, total)
+
+    def export_audacity(self, allow_partial=False):
         """Export project as an Audacity-compatible zip with per-speaker WAV tracks,
         a LOF file for auto-import, and a labels file for chunk annotations."""
-        chunks_with_audio = self._load_chunks_with_audio()
-        if not chunks_with_audio:
-            return False, "No audio segments found"
+        try:
+            chunks, problems, total = self._prepare_export(allow_partial)
+            zip_path = os.path.join(self.root_dir, "audacity_export.zip")
+            with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
+                timeline, decode_problems, track_files = self._write_timeline(
+                    chunks, os.path.join(tmp, "book.wav"), allow_partial, track_dir=tmp)
+                problems += decode_problems
 
-        # Phase 1 — Compute timeline
-        pause_ms, same_speaker_pause_ms = self._load_pause_defaults()
-        timeline = compute_timeline(chunks_with_audio, pause_ms, same_speaker_pause_ms)
+                speakers_ordered = list(track_files)
+                lof_content = "".join(f'file "{sanitize_filename(s)}.wav"\n' for s in speakers_ordered)
+                label_lines = []
+                for chunk, start_ms, end_ms in timeline:
+                    label = f"[{chunk['speaker']}] {chunk.get('text', '')[:80]}"
+                    label_lines.append(f"{start_ms / 1000.0:.6f}\t{end_ms / 1000.0:.6f}\t{label}")
 
-        if not timeline:
-            return False, "No audio segments found"
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("project.lof", lof_content)
+                    zf.writestr("labels.txt", "\n".join(label_lines) + "\n")
+                    for speaker in speakers_ordered:
+                        zf.write(track_files[speaker], f"{sanitize_filename(speaker)}.wav")
+        except ExportBlocked as e:
+            return False, str(e)
+        return True, zip_path + self._partial_note(problems, total)
 
-        # Total duration = last chunk's start + its length
-        last_chunk, last_seg, last_start = timeline[-1]
-        total_duration_ms = last_start + len(last_seg)
-
-        # Phase 2 — Build per-speaker WAV tracks
-        speakers_ordered = []
-        seen = set()
-        for chunk, segment, start_ms in timeline:
-            if chunk["speaker"] not in seen:
-                speakers_ordered.append(chunk["speaker"])
-                seen.add(chunk["speaker"])
-
-        speaker_tracks = {}
-        for speaker in speakers_ordered:
-            track_cursor = 0
-            track = AudioSegment.empty()
-
-            for chunk, segment, start_ms in timeline:
-                if chunk["speaker"] != speaker:
-                    continue
-                # Insert silence gap from current track position to this chunk's start
-                gap = start_ms - track_cursor
-                if gap > 0:
-                    track += AudioSegment.silent(duration=gap)
-                track += segment
-                track_cursor = start_ms + len(segment)
-
-            # Pad to total duration so all tracks are equal length
-            remaining = total_duration_ms - track_cursor
-            if remaining > 0:
-                track += AudioSegment.silent(duration=remaining)
-
-            speaker_tracks[speaker] = track
-
-        # Phase 3 — Build LOF and labels content
-        lof_lines = []
-        for speaker in speakers_ordered:
-            safe_name = sanitize_filename(speaker)
-            lof_lines.append(f'file "{safe_name}.wav"')
-        lof_content = "\n".join(lof_lines) + "\n"
-
-        label_lines = []
-        for chunk, segment, start_ms in timeline:
-            start_sec = start_ms / 1000.0
-            end_sec = (start_ms + len(segment)) / 1000.0
-            text_preview = chunk.get("text", "")[:80]
-            label = f"[{chunk['speaker']}] {text_preview}"
-            label_lines.append(f"{start_sec:.6f}\t{end_sec:.6f}\t{label}")
-        labels_content = "\n".join(label_lines) + "\n"
-
-        # Phase 4 — Zip everything
-        zip_path = os.path.join(self.root_dir, "audacity_export.zip")
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("project.lof", lof_content)
-            zf.writestr("labels.txt", labels_content)
-
-            for speaker in speakers_ordered:
-                safe_name = sanitize_filename(speaker)
-                wav_buffer = io.BytesIO()
-                speaker_tracks[speaker].export(wav_buffer, format="wav")
-                zf.writestr(f"{safe_name}.wav", wav_buffer.getvalue())
-
-        return True, zip_path
-
-    def merge_m4b(self, per_chunk_chapters=False, metadata=None):
+    def merge_m4b(self, per_chunk_chapters=False, metadata=None, allow_partial=False):
         """Merge audio chunks into an M4B audiobook with chapter markers.
 
         Args:
             per_chunk_chapters: If True, each chunk is a chapter. If False,
-                detect chapter headings and group chunks into sections.
+                chapters start at heading chunks (or at scene breaks when the
+                book has no headings).
             metadata: Optional dict with keys: title, author, narrator, year,
                 description, cover_path (absolute path to cover image).
+            allow_partial: Export even if some lines have no up-to-date audio.
 
         Returns:
             tuple: (success: bool, message: str)
         """
         metadata = metadata or {}
-        chunks_with_audio = self._load_chunks_with_audio()
-        if not chunks_with_audio:
-            return False, "No audio segments found"
-
-        # Phase 1 — Compute timeline
-        pause_ms, same_speaker_pause_ms = self._load_pause_defaults()
-        timeline = compute_timeline(chunks_with_audio, pause_ms, same_speaker_pause_ms)
-
-        if not timeline:
-            return False, "No audio segments found"
-
-        # Phase 2 — Build chapters
-        chapters = self._build_m4b_chapters(timeline, per_chunk_chapters)
-        print(f"  M4B: {len(chapters)} chapters")
-
-        # Phase 3 — Combine audio and export to temp WAV
-        audio_segments = [seg for _, seg, _ in timeline]
-        speakers = [chunk["speaker"] for chunk, _, _ in timeline]
-        pause_overrides = [chunk.get("pause_after") for chunk, _, _ in timeline]
-        final_audio = combine_audio_with_pauses(
-            audio_segments, speakers, pause_ms, same_speaker_pause_ms, pause_overrides
-        )
-
-        temp_wav = os.path.join(self.root_dir, "temp_m4b_combined.wav")
-        meta_path = os.path.join(self.root_dir, "temp_m4b_meta.txt")
         output_path = os.path.join(self.root_dir, "audiobook.m4b")
-
         try:
-            final_audio.export(temp_wav, format="wav")
+            chunks, problems, total = self._prepare_export(allow_partial)
+            with tempfile.TemporaryDirectory(dir=self.root_dir, prefix="temp_merge_") as tmp:
+                wav_path = os.path.join(tmp, "book.wav")
+                timeline, decode_problems, _ = self._write_timeline(chunks, wav_path, allow_partial)
+                problems += decode_problems
 
-            # Phase 4 — Write FFmpeg metadata file with book metadata
-            meta_lines = [";FFMETADATA1"]
-            meta_lines.append(f"title={self._escape_ffmeta(metadata.get('title') or 'Audiobook')}")
-            meta_lines.append(f"artist={self._escape_ffmeta(metadata.get('author') or '')}")
-            meta_lines.append(f"album_artist={self._escape_ffmeta(metadata.get('narrator') or '')}")
-            meta_lines.append(f"date={self._escape_ffmeta(metadata.get('year') or '')}")
-            meta_lines.append(f"comment={self._escape_ffmeta(metadata.get('description') or '')}")
-            meta_lines.append("genre=Audiobook")
-            meta_lines.append("")
-            for title, start_ms, end_ms in chapters:
-                safe_title = self._escape_ffmeta(title)
-                meta_lines.append("[CHAPTER]")
-                meta_lines.append("TIMEBASE=1/1000")
-                meta_lines.append(f"START={start_ms}")
-                meta_lines.append(f"END={end_ms}")
-                meta_lines.append(f"title={safe_title}")
+                chapters = self._build_m4b_chapters(timeline, per_chunk_chapters, metadata.get("title"))
+                print(f"  M4B: {len(chapters)} chapters")
+
+                meta_lines = [";FFMETADATA1"]
+                meta_lines.append(f"title={self._escape_ffmeta(metadata.get('title') or 'Audiobook')}")
+                meta_lines.append(f"artist={self._escape_ffmeta(metadata.get('author') or '')}")
+                meta_lines.append(f"album_artist={self._escape_ffmeta(metadata.get('narrator') or '')}")
+                meta_lines.append(f"date={self._escape_ffmeta(metadata.get('year') or '')}")
+                meta_lines.append(f"comment={self._escape_ffmeta(metadata.get('description') or '')}")
+                meta_lines.append("genre=Audiobook")
                 meta_lines.append("")
+                for title, start_ms, end_ms in chapters:
+                    meta_lines.append("[CHAPTER]")
+                    meta_lines.append("TIMEBASE=1/1000")
+                    meta_lines.append(f"START={start_ms}")
+                    meta_lines.append(f"END={end_ms}")
+                    meta_lines.append(f"title={self._escape_ffmeta(title)}")
+                    meta_lines.append("")
+                meta_path = os.path.join(tmp, "meta.txt")
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(meta_lines))
 
-            with open(meta_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(meta_lines))
-
-            # Phase 5 — FFmpeg: WAV + chapters → M4B (AAC)
-            cover_path = metadata.get("cover_path") or ""
-            has_cover = cover_path and os.path.exists(cover_path)
-
-            cmd = ["ffmpeg", "-y", "-i", temp_wav]
-            if has_cover:
-                cmd += ["-i", cover_path]
-            cmd += ["-i", meta_path, "-map_metadata", "2" if has_cover else "1"]
-            # Map audio stream
-            cmd += ["-map", "0:a"]
-            if has_cover:
-                # Map cover as attached picture
-                cmd += ["-map", "1:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
-            cmd += [
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-movflags", "+faststart",
-                output_path
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-            if result.returncode != 0:
-                print(f"FFmpeg stderr: {result.stderr[-500:]}")
-                return False, f"FFmpeg failed (exit {result.returncode})"
-
-        finally:
-            for tmp in [temp_wav, meta_path]:
-                if os.path.exists(tmp):
-                    try:
-                        os.remove(tmp)
-                    except OSError:
-                        pass
-
-        return True, "audiobook.m4b"
+                # FFmpeg: WAV + chapters -> M4B (AAC)
+                cover_path = metadata.get("cover_path") or ""
+                has_cover = cover_path and os.path.exists(cover_path)
+                args = ["-i", wav_path]
+                if has_cover:
+                    args += ["-i", cover_path]
+                args += ["-i", meta_path, "-map_metadata", "2" if has_cover else "1", "-map", "0:a"]
+                if has_cover:
+                    args += ["-map", "1:v", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+                tmp_m4b = os.path.join(tmp, "book.m4b")
+                args += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", tmp_m4b]
+                _run_ffmpeg(args)
+                os.replace(tmp_m4b, output_path)
+        except ExportBlocked as e:
+            return False, str(e)
+        return True, "audiobook.m4b" + self._partial_note(problems, total)
 
     @staticmethod
     def _escape_ffmeta(text):
@@ -646,71 +762,45 @@ class ProjectManager:
         text = text.replace("\n", " ")
         return text
 
-    # Regex for detecting chapter/section headings in chunk text
-    _HEADING_RE = re.compile(
-        r'^(chapter|part|book|volume|prologue|epilogue|introduction|conclusion|act|section)\b',
-        re.IGNORECASE
-    )
-
-    def _build_m4b_chapters(self, timeline, per_chunk_chapters):
+    @staticmethod
+    def _build_m4b_chapters(timeline, per_chunk_chapters, book_title=None):
         """Build chapter list from timeline entries.
+
+        Chapters start at heading chunks; text before the first heading is an
+        "Introduction" chapter. A book without headings gets one chapter per
+        scene (split at scene breaks), or one chapter if it has none.
 
         Returns:
             list of (title, start_ms, end_ms) tuples
         """
         if per_chunk_chapters:
-            chapters = []
-            for chunk, segment, start_ms in timeline:
-                end_ms = start_ms + len(segment)
-                text_preview = chunk.get("text", "")[:80]
-                title = f"[{chunk['speaker']}] {text_preview}"
-                chapters.append((title, start_ms, end_ms))
-            return chapters
+            return [(f"[{chunk['speaker']}] {chunk.get('text', '')[:80]}", start_ms, end_ms)
+                    for chunk, start_ms, end_ms in timeline]
 
-        # Smart grouping: detect chapter headings
-        heading_indices = []
-        for i, (chunk, segment, start_ms) in enumerate(timeline):
-            text = chunk.get("text", "").strip()
-            # Short structural text (likely a heading) or starts with heading keyword
-            if self._HEADING_RE.match(text):
-                heading_indices.append(i)
-            elif len(text) < 80 and '"' not in text and text and self._HEADING_RE.search(text):
-                heading_indices.append(i)
-
-        # If no headings detected, fall back to per-chunk
-        if not heading_indices:
-            print("  M4B: No chapter headings detected, falling back to per-chunk chapters")
-            return self._build_m4b_chapters(timeline, per_chunk_chapters=True)
+        starts = [i for i, (chunk, _, _) in enumerate(timeline) if chunk.get("heading")]
+        titles = {i: timeline[i][0].get("text", "").strip() for i in starts}
+        if starts and starts[0] > 0:
+            starts.insert(0, 0)
+            titles[0] = "Introduction"
+        if not starts:
+            starts = [0] + [i + 1 for i, (chunk, _, _) in enumerate(timeline[:-1])
+                            if chunk.get("scene_break_after")]
+            if len(starts) == 1:
+                titles = {0: book_title or "Audiobook"}
+            else:
+                titles = {i: f"{n}. {timeline[i][0].get('text', '').strip()[:60]}"
+                          for n, i in enumerate(starts, 1)}
 
         chapters = []
-
-        # Pre-heading chunks → "Introduction"
-        if heading_indices[0] > 0:
-            start_ms = timeline[0][2]
-            last_before = heading_indices[0] - 1
-            end_ms = timeline[last_before][2] + len(timeline[last_before][1])
-            chapters.append(("Introduction", start_ms, end_ms))
-
-        # Each heading starts a chapter that runs until the next heading
-        for idx, head_i in enumerate(heading_indices):
-            title = timeline[head_i][0].get("text", "").strip()
-            # Truncate long titles
+        for n, first in enumerate(starts):
+            last = (starts[n + 1] if n + 1 < len(starts) else len(timeline)) - 1
+            title = titles[first]
             if len(title) > 120:
                 title = title[:117] + "..."
-
-            start_ms = timeline[head_i][2]
-
-            # End = start of next heading, or end of last chunk
-            if idx + 1 < len(heading_indices):
-                next_head_i = heading_indices[idx + 1]
-                last_in_group = next_head_i - 1
-            else:
-                last_in_group = len(timeline) - 1
-
-            end_ms = timeline[last_in_group][2] + len(timeline[last_in_group][1])
-            chapters.append((title, start_ms, end_ms))
-
+            chapters.append((title, timeline[first][1], timeline[last][2]))
         return chapters
+
+    # --- Rendering many chunks ---------------------------------------------
 
     def generate_chunks_parallel(self, indices, max_workers=2, progress_callback=None,
                                   cancel_check=None):
@@ -729,12 +819,14 @@ class ProjectManager:
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        results = {"completed": [], "failed": [], "cancelled": 0}
+        results = {"completed": [], "failed": [], "cancelled": 0, "audio_seconds": 0.0, "wall_seconds": 0.0}
+        t_start = time.time()
 
         # Filter out empty-text chunks
         chunks = self.load_chunks()
         if chunks:
             indices = [i for i in indices if 0 <= i < len(chunks) and chunks[i].get("text", "").strip()]
+        uid_by_index = {i: chunks[i]["uid"] for i in indices}
 
         total = len(indices)
 
@@ -762,6 +854,7 @@ class ProjectManager:
                     success, msg = future.result()
                     if success:
                         results["completed"].append(idx)
+                        results["audio_seconds"] += self._clip_seconds(msg)
                         print(f"Chunk {idx} completed: {msg}")
                     else:
                         results["failed"].append((idx, msg))
@@ -776,17 +869,22 @@ class ProjectManager:
             # Reset remaining "generating" chunks to "pending"
             if cancelled:
                 done_indices = set(results["completed"]) | {idx for idx, _ in results["failed"]}
-                chunks = self.load_chunks()
-                if chunks:
-                    for idx in indices:
-                        if idx not in done_indices and 0 <= idx < len(chunks) and chunks[idx].get("status") == "generating":
-                            chunks[idx]["status"] = "pending"
-                            results["cancelled"] += 1
-                    self.save_chunks(chunks)
+                pending = {uid_by_index[idx] for idx in indices if idx not in done_indices}
+                for chunk in self.load_chunks():
+                    if chunk["uid"] in pending and chunk.get("status") == "generating":
+                        results["cancelled"] += 1
+                self._update_chunks_by_uid({uid: {"status": "pending"} for uid in pending})
 
+        results["wall_seconds"] = time.time() - t_start
         print(f"Parallel generation complete: {len(results['completed'])} succeeded, "
-              f"{len(results['failed'])} failed, {results['cancelled']} cancelled")
+              f"{len(results['failed'])} failed, {results['cancelled']} cancelled; {throughput_text(results)}")
         return results
+
+    def _clip_seconds(self, audio_path):
+        try:
+            return sf.info(os.path.join(self.root_dir, audio_path)).duration
+        except Exception:
+            return 0.0
 
     def _group_indices_by_voice_type(self, indices, chunks, voice_config):
         """Reorder indices so chunks with the same voice type are contiguous.
@@ -832,7 +930,7 @@ class ProjectManager:
         return reordered
 
     def generate_chunks_batch(self, indices, batch_seed=-1, batch_size=4, progress_callback=None,
-                               batch_group_by_type=False, cancel_check=None):
+                               batch_group_by_type=True, cancel_check=None):
         """Generate multiple chunks using batch TTS API with a single seed.
 
         Args:
@@ -845,9 +943,11 @@ class ProjectManager:
             cancel_check: Optional callable returning True when cancellation is requested
 
         Returns:
-            dict with 'completed', 'failed', and 'cancelled' keys
+            dict with 'completed', 'failed', and 'cancelled' keys. A chunk is
+            'cancelled' only when cancellation stopped it before its batch ran.
         """
-        results = {"completed": [], "failed": [], "cancelled": 0}
+        results = {"completed": [], "failed": [], "cancelled": 0, "audio_seconds": 0.0, "wall_seconds": 0.0}
+        t_start = time.time()
 
         # Load chunks and voice config
         chunks = self.load_chunks()
@@ -863,10 +963,8 @@ class ProjectManager:
 
         print(f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed}, "
               f"group_by_type={batch_group_by_type})...")
-        voice_config = {}
-        if os.path.exists(self.voice_config_path):
-            with open(self.voice_config_path, "r", encoding="utf-8") as f:
-                voice_config = json.load(f)
+        voice_config = self._load_voice_config()
+        tts_cfg = self._load_tts_config()
 
         # Get TTS engine
         engine = self.get_engine()
@@ -875,11 +973,11 @@ class ProjectManager:
                 results["failed"].append((idx, "TTS engine not initialized"))
             return results
 
-        # Mark all chunks as generating
-        for idx in indices:
-            if 0 <= idx < len(chunks):
-                chunks[idx]["status"] = "generating"
-        self.save_chunks(chunks)
+        # Chunks are identified by uid from here on: rows inserted or deleted
+        # during the render must not receive another row's result.
+        uid_by_index = {idx: chunks[idx]["uid"] for idx in indices}
+        chunk_by_index = {idx: chunks[idx] for idx in indices}
+        self._update_chunks_by_uid({uid: {"status": "generating"} for uid in uid_by_index.values()})
 
         # Optionally reorder indices so same voice-type chunks are contiguous.
         # This produces larger homogeneous batches (e.g. all custom voices
@@ -891,10 +989,9 @@ class ProjectManager:
         batches = [indices[i:i + batch_size] for i in range(0, len(indices), batch_size)]
         print(f"Processing {len(batches)} batches...")
 
-        cancelled = False
+        attempted = set()
         for batch_num, batch_indices in enumerate(batches):
             if cancel_check and cancel_check():
-                cancelled = True
                 print(f"[CANCEL] Cancellation requested before batch {batch_num + 1}")
                 break
 
@@ -902,113 +999,101 @@ class ProjectManager:
 
             # Build batch request data
             batch_chunks = []
+            render_sigs = {}
             for idx in batch_indices:
-                if 0 <= idx < len(chunks):
-                    chunk = chunks[idx]
-                    # Resolve aliases so batch uses canonical speaker config
-                    speaker = chunk.get("speaker", "")
-                    canonical = self._resolve_alias(speaker, voice_config)
-                    batch_chunks.append({
-                        "index": idx,
-                        "text": chunk.get("text", ""),
-                        "instruct": chunk.get("instruct", ""),
-                        "speaker": canonical
-                    })
+                chunk = chunk_by_index[idx]
+                # Resolve aliases so batch uses canonical speaker config
+                canonical = self._resolve_alias(chunk.get("speaker", ""), voice_config)
+                render_sigs[idx] = self.render_signature(chunk, voice_config, tts_cfg)
+                batch_chunks.append({
+                    "index": idx,
+                    "text": chunk.get("text", ""),
+                    "instruct": chunk.get("instruct", ""),
+                    "speaker": canonical
+                })
+            attempted.update(batch_indices)
 
             # Call batch TTS with single seed
             batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed)
 
-            # Process completed chunks - convert to MP3 and update status
-            chunks = self.load_chunks()  # Reload for each batch
-
+            updates = {}
             for idx in batch_results["completed"]:
-                if not (0 <= idx < len(chunks)):
-                    print(f"Chunk {idx} skipped: index out of range (chunks changed during generation?)")
-                    results["failed"].append((idx, "Index out of range after reload"))
-                    continue
-
+                uid = uid_by_index.get(idx)
                 temp_path = os.path.join(self.root_dir, f"temp_batch_{idx}.wav")
-
-                if not os.path.exists(temp_path):
+                if uid is None or not os.path.exists(temp_path):
                     results["failed"].append((idx, "Temp audio file not found"))
-                    chunks[idx]["status"] = "error"
+                    if uid:
+                        updates[uid] = {"status": "error"}
                     continue
-
                 try:
-                    chunk = chunks[idx]
-                    speaker = chunk.get("speaker", "unknown")
-                    filename_base = f"voiceline_{idx+1:04d}_{sanitize_filename(speaker)}"
-
-                    try:
-                        segment = AudioSegment.from_file(temp_path)
-                        if len(segment) == 0:
-                            results["failed"].append((idx, "Audio has 0 duration"))
-                            chunks[idx]["status"] = "error"
-                            continue
-
-                        mp3_filename = f"{filename_base}.mp3"
-                        mp3_filepath = os.path.join(self.voicelines_dir, mp3_filename)
-                        segment.export(mp3_filepath, format="mp3")
-
-                        # Validate: conda ffmpeg often lacks libmp3lame, producing
-                        # a tiny (~428 byte) header-only file without raising an error
-                        mp3_size = os.path.getsize(mp3_filepath) if os.path.exists(mp3_filepath) else 0
-                        if mp3_size < 1024:
-                            print(f"MP3 export produced invalid file ({mp3_size} bytes) for chunk {idx} — ffmpeg likely lacks MP3 encoder (libmp3lame). Falling back to WAV.")
-                            os.remove(mp3_filepath)
-                            raise RuntimeError("MP3 export produced invalid file")
-
-                        chunks[idx]["audio_path"] = f"voicelines/{mp3_filename}"
-
-                    except Exception as e:
-                        if "invalid file" not in str(e).lower():
-                            print(f"MP3 conversion failed for chunk {idx}: {e}")
-                        wav_filename = f"{filename_base}.wav"
-                        wav_filepath = os.path.join(self.voicelines_dir, wav_filename)
-                        shutil.copy(temp_path, wav_filepath)
-                        chunks[idx]["audio_path"] = f"voicelines/{wav_filename}"
-
-                    chunks[idx]["status"] = "done"
+                    if sf.info(temp_path).frames == 0:
+                        os.remove(temp_path)
+                        raise ValueError("Audio has 0 duration")
+                    speaker = self._resolve_alias(chunk_by_index[idx].get("speaker", ""), voice_config)
+                    audio_path = self._store_clip(temp_path, uid, speaker)
+                    updates[uid] = {"status": "done", "audio_path": audio_path, "render_sig": render_sigs[idx]}
                     results["completed"].append(idx)
-                    print(f"Chunk {idx} completed: {chunks[idx]['audio_path']}")
-
-                    if os.path.exists(temp_path):
-                        for attempt in range(3):
-                            try:
-                                os.remove(temp_path)
-                                break
-                            except OSError:
-                                if attempt < 2:
-                                    time.sleep(0.1 * (attempt + 1))
-                                else:
-                                    print(f"Warning: Could not delete temp file {temp_path}")
-
+                    results["audio_seconds"] += self._clip_seconds(audio_path)
+                    print(f"Chunk {idx} completed: {audio_path}")
                 except Exception as e:
                     print(f"Error processing chunk {idx}: {e}")
                     results["failed"].append((idx, str(e)))
-                    chunks[idx]["status"] = "error"
+                    updates[uid] = {"status": "error"}
 
             for idx, error in batch_results["failed"]:
-                if 0 <= idx < len(chunks):
-                    chunks[idx]["status"] = "error"
                 results["failed"].append((idx, error))
+                if idx in uid_by_index:
+                    updates[uid_by_index[idx]] = {"status": "error"}
 
-            self.save_chunks(chunks)
+            # CLAUDE CODE: The engine must report every requested chunk; one it
+            # did not report was still not rendered, which is a failure.
+            reported = set(batch_results["completed"]) | {idx for idx, _ in batch_results["failed"]}
+            for idx in batch_indices:
+                if idx not in reported:
+                    results["failed"].append((idx, "TTS engine returned no result for this chunk"))
+                    updates[uid_by_index[idx]] = {"status": "error"}
+
+            for uid in self._update_chunks_by_uid(updates):
+                print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
 
             if progress_callback:
                 progress_callback(len(results["completed"]), len(results["failed"]), total)
 
-        # Reset remaining "generating" chunks to "pending" on cancel or completion
-        done_indices = set(results["completed"]) | {idx for idx, _ in results["failed"]}
-        chunks = self.load_chunks()
-        if chunks:
-            for idx in indices:
-                if idx not in done_indices and 0 <= idx < len(chunks) and chunks[idx].get("status") == "generating":
-                    chunks[idx]["status"] = "pending"
-                    results["cancelled"] += 1
-            if results["cancelled"]:
-                self.save_chunks(chunks)
+        # Chunks whose batch never ran (cancelled) go back to pending.
+        not_run = [uid_by_index[idx] for idx in indices if idx not in attempted]
+        results["cancelled"] = len(not_run)
+        if not_run:
+            self._update_chunks_by_uid({uid: {"status": "pending"} for uid in not_run})
 
+        results["wall_seconds"] = time.time() - t_start
         print(f"Batch generation complete: {len(results['completed'])} succeeded, "
-              f"{len(results['failed'])} failed, {results['cancelled']} cancelled")
+              f"{len(results['failed'])} failed, {results['cancelled']} cancelled; {throughput_text(results)}")
         return results
+
+
+def throughput_text(results):
+    """Measured render speed of a generate_chunks_* result, for the task log."""
+    audio, wall = results.get("audio_seconds", 0.0), results.get("wall_seconds", 0.0)
+    rate = audio / wall if wall > 0 else 0.0
+    return f"{audio / 60:.1f} min of audio in {wall / 60:.1f} min ({rate:.2f}x real-time)"
+
+
+def _write_silence(soundfile, frames, block=48000):
+    """Write `frames` zero samples to an open mono int16 SoundFile, in blocks."""
+    zeros = np.zeros(block, dtype=np.int16)
+    while frames > 0:
+        n = min(frames, block)
+        soundfile.write(zeros[:n])
+        frames -= n
+
+
+def _run_ffmpeg(args):
+    """Run ffmpeg with `args` (overwriting outputs); raises ExportBlocked on failure."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"] + args
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    except FileNotFoundError:
+        raise ExportBlocked("ffmpeg was not found on PATH")
+    if result.returncode != 0:
+        print(f"FFmpeg stderr: {result.stderr[-500:]}")
+        raise ExportBlocked(f"FFmpeg failed (exit {result.returncode})")
