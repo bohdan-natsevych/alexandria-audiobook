@@ -699,7 +699,9 @@ class _HTMLTextExtractor(HTMLParser):
         'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
         'li', 'blockquote', 'br', 'hr', 'tr', 'section', 'article',
     })
-    SKIP_TAGS = frozenset({'style', 'script'})
+    # CLAUDE CODE: 'title' holds the document title from <head>; HTMLParser reports it as
+    # data, so without skipping it every chapter's title is read into the book text.
+    SKIP_TAGS = frozenset({'style', 'script', 'title'})
 
     def __init__(self):
         super().__init__()

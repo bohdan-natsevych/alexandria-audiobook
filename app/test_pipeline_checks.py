@@ -245,6 +245,14 @@ class RuStressTests(unittest.TestCase):
         self.assertEqual(ru_stress.prepare("OK, 42!", overrides={}, accentize=self.fake({})), "OK, 42!")
 
 
+class EpubTextTests(unittest.TestCase):
+    def test_document_title_is_not_book_text(self):
+        import app as app_module
+        extractor = app_module._HTMLTextExtractor()
+        extractor.feed("<html><head><title>Unknown</title></head><body><p>Глава.</p><p>Текст.</p></body></html>")
+        self.assertEqual(extractor.get_text().split(), ["Глава.", "Текст."])
+
+
 class TTSSettingsTests(unittest.TestCase):
     def _engine(self, **tts_cfg):
         return tts.TTSEngine({"tts": dict({"mode": "local", "language": "Russian",
