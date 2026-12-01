@@ -8,7 +8,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTa
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Literal, Optional, Dict
 import re
 import time
@@ -20,10 +20,9 @@ import aiofiles
 from utils import atomic_json_write
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
-from math import ceil
 
 # Import ProjectManager
-from project import ProjectManager
+from project import ProjectManager, throughput_text
 from default_prompts import load_default_prompts
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
@@ -260,9 +259,15 @@ class TTSConfig(BaseModel):
     sub_batch_min_size: int = 4  # minimum chunks per sub-batch before allowing a split
     sub_batch_ratio: float = 5.0  # max longest/shortest length ratio before splitting
     sub_batch_max_items: int = 12  # hard cap on sequences per sub-batch (0 = auto from VRAM estimate; 12 fits a 12 GB GPU)
-    batch_group_by_type: bool = False  # group chunks by voice type for efficient batching
+    # CLAUDE CODE: How local Qwen clone voices use instructs: the line's instruct plus the voice's stable traits,
+    # the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
+    clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_and_traits"
+    max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
+    max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
+    batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
     pause_between_speakers_ms: int = 500  # silence (ms) between different speakers during merge
     pause_same_speaker_ms: int = 250  # silence (ms) when same speaker continues during merge
+    pause_scene_break_ms: int = 1500  # silence (ms) at a scene break ("***" in the book) during merge
 
 class GenerationConfig(BaseModel):
     chunk_size: int = 3000
@@ -277,6 +282,7 @@ class GenerationConfig(BaseModel):
     presence_penalty: float = 0.0
     banned_tokens: List[str] = []
     merge_narrators: bool = False
+    review_batch_size: int = Field(default=25, ge=1, le=200)  # script entries per review LLM call
 
 class PromptConfig(BaseModel):
     system_prompt: Optional[str] = None
@@ -546,7 +552,12 @@ async def get_config():
             "sub_batch_enabled": True,
             "sub_batch_min_size": 4,
             "sub_batch_ratio": 5,
-            "sub_batch_max_items": 12
+            "sub_batch_max_items": 12,
+            "batch_group_by_type": True,
+            "pause_scene_break_ms": 1500,
+            "clone_instruct_mode": "line_and_traits",
+            "max_chunk_chars": 500,
+            "max_new_tokens": 2048
         },
         "generation": {
             "chunk_size": 3000,
@@ -558,7 +569,8 @@ async def get_config():
             "top_p": 0.8,
             "top_k": 20,
             "min_p": 0,
-            "presence_penalty": 0.0
+            "presence_penalty": 0.0,
+            "review_batch_size": 25
         },
         "prompts": {
             "system_prompt": "",
@@ -865,12 +877,13 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
         raise HTTPException(status_code=400, detail="Script review already running")
 
     window_size = max(1, min(int(request.window_size or 4), 12))
-    total_entries = 0
+    script_entries = []
     try:
         with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
-            total_entries = len(json.load(f))
+            script_entries = json.load(f)
     except (json.JSONDecodeError, ValueError, OSError):
-        total_entries = 0
+        script_entries = []
+    total_entries = len(script_entries)
 
     review_batch_size = 25
     if os.path.exists(CONFIG_PATH):
@@ -881,7 +894,8 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
         except (json.JSONDecodeError, ValueError, TypeError, OSError):
             review_batch_size = 25
 
-    estimated_calls = ceil(total_entries / review_batch_size) if total_entries else 0
+    from review_script import plan_review_batches
+    estimated_calls = len(plan_review_batches(script_entries, review_batch_size))
     background_tasks.add_task(
         run_process,
         [sys.executable, "-u", "review_script.py", "--context-window", str(window_size)],
@@ -1033,8 +1047,8 @@ async def get_audiobook():
 
 @app.get("/api/chunks")
 async def get_chunks():
-    chunks = project_manager.load_chunks()
-    return chunks
+    # Lines whose clip no longer matches their text, voice or engine show as pending.
+    return project_manager.refresh_stale()
 
 class ChunkRestoreRequest(BaseModel):
     chunk: dict
@@ -1089,8 +1103,12 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks)
     background_tasks.add_task(task)
     return {"status": "started"}
 
+class ExportRequest(BaseModel):
+    # Export even if some lines have no up-to-date audio (a partial preview).
+    allow_partial: bool = False
+
 @app.post("/api/merge")
-async def merge_audio_endpoint(background_tasks: BackgroundTasks):
+async def merge_audio_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
     # Reuse audio process state for merge if possible, or just background it
     # For simplicity, we just background it and frontend will assume it works
     # Or we can link it to process_state["audio"]
@@ -1099,7 +1117,7 @@ async def merge_audio_endpoint(background_tasks: BackgroundTasks):
         process_state["audio"]["running"] = True
         process_state["audio"]["logs"] = ["Starting merge..."]
         try:
-            success, msg = project_manager.merge_audio()
+            success, msg = project_manager.merge_audio(allow_partial=request.allow_partial)
             if success:
                 process_state["audio"]["logs"].append(f"Merge complete: {msg}")
             else:
@@ -1129,7 +1147,7 @@ async def unload_models_endpoint():
     return {"status": "ok", "unloaded": unloaded}
 
 @app.post("/api/export_audacity")
-async def export_audacity_endpoint(background_tasks: BackgroundTasks):
+async def export_audacity_endpoint(background_tasks: BackgroundTasks, request: ExportRequest = ExportRequest()):
     if process_state["audacity_export"]["running"]:
         raise HTTPException(status_code=400, detail="Audacity export already running")
 
@@ -1137,7 +1155,7 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks):
         process_state["audacity_export"]["running"] = True
         process_state["audacity_export"]["logs"] = ["Starting Audacity export..."]
         try:
-            success, msg = project_manager.export_audacity()
+            success, msg = project_manager.export_audacity(allow_partial=request.allow_partial)
             if success:
                 process_state["audacity_export"]["logs"].append(f"Export complete: {msg}")
             else:
@@ -1159,6 +1177,7 @@ async def get_audacity_export():
 
 class M4bExportRequest(BaseModel):
     per_chunk_chapters: bool = False
+    allow_partial: bool = False
     title: str = ""
     author: str = ""
     narrator: str = ""
@@ -1182,7 +1201,8 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
                 "description": request.description,
                 "cover_path": os.path.join(ROOT_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(ROOT_DIR, "m4b_cover.jpg")) else "",
             }
-            success, msg = project_manager.merge_m4b(per_chunk_chapters=request.per_chunk_chapters, metadata=meta)
+            success, msg = project_manager.merge_m4b(per_chunk_chapters=request.per_chunk_chapters, metadata=meta,
+                                                     allow_partial=request.allow_partial)
             if success:
                 process_state["m4b_export"]["logs"].append(f"Export complete: {msg}")
             else:
@@ -1265,6 +1285,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
             if cancelled:
                 msg += f", {cancelled} cancelled"
             process_state["audio"]["logs"].append(msg)
+            process_state["audio"]["logs"].append(f"Measured speed: {throughput_text(results)}")
             if results["failed"]:
                 for idx, err in results["failed"]:
                     process_state["audio"]["logs"].append(f"  Chunk {idx} failed: {err}")
@@ -1288,7 +1309,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     # Load batch_seed and batch_size from config
     batch_seed = -1
     batch_size = 16
-    batch_group_by_type = False
+    batch_group_by_type = True
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -1298,7 +1319,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                 if seed_val is not None and seed_val != "":
                     batch_seed = int(seed_val)
                 batch_size = max(1, tts_cfg.get("parallel_workers", 16))
-                batch_group_by_type = tts_cfg.get("batch_group_by_type", False)
+                batch_group_by_type = tts_cfg.get("batch_group_by_type", True)
         except (json.JSONDecodeError, ValueError):
             pass
 
@@ -1332,6 +1353,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
             if cancelled:
                 msg += f", {cancelled} cancelled"
             process_state["audio"]["logs"].append(msg)
+            process_state["audio"]["logs"].append(f"Measured speed: {throughput_text(results)}")
             if results["failed"]:
                 for idx, err in results["failed"]:
                     process_state["audio"]["logs"].append(f"  Chunk {idx} failed: {err}")

@@ -184,7 +184,7 @@
                             </div>
                             <div class="col-md-2">
                                 <div class="form-check form-switch mt-4">
-                                    <input class="form-check-input" type="checkbox" id="batch-group-by-type">
+                                    <input class="form-check-input" type="checkbox" id="batch-group-by-type" checked>
                                     <label class="form-check-label" for="batch-group-by-type">Optimize Batch Order</label>
                                 </div>
                                 <div class="form-text">Group by voice type for GPU efficiency (disables sequential order)</div>
@@ -213,6 +213,27 @@
                             </div>
                         </div>
                         <div class="row mb-3">
+                            <div class="col-md-4">
+                                <label class="form-label">Clone Voice Instructions (Qwen)</label>
+                                <select class="form-select" id="clone-instruct-mode">
+                                    <option value="line_and_traits" selected>Line emotion + stable voice traits</option>
+                                    <option value="line_only">Line emotion only</option>
+                                    <option value="reference_only">Reference clip only (no instructions)</option>
+                                </select>
+                                <div class="form-text">What local Qwen clone voices are told besides the reference clip. Changing it marks those lines pending, so you can render a few and compare.</div>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label">Max Chunk Length (chars)</label>
+                                <input type="number" class="form-control" id="max-chunk-chars" value="500" min="50" max="2000" step="50">
+                                <div class="form-text">Longer lines are split at sentence/clause ends. Applies when the chunk list is rebuilt from the script.</div>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label">Max New Tokens</label>
+                                <input type="number" class="form-control" id="max-new-tokens" value="2048" min="256" max="8192" step="256">
+                                <div class="form-text">Qwen audio tokens per line (~12.5 per second). A line that reaches it fails instead of being cut off silently.</div>
+                            </div>
+                        </div>
+                        <div class="row mb-3">
                             <div class="col-md-2">
                                 <label class="form-label">Speaker Change Pause (ms)</label>
                                 <input type="number" class="form-control" id="pause-between-speakers" value="500" min="0" step="50">
@@ -222,6 +243,11 @@
                                 <label class="form-label">Same Speaker Pause (ms)</label>
                                 <input type="number" class="form-control" id="pause-same-speaker" value="250" min="0" step="50">
                                 <div class="form-text">Silence when same speaker continues on merge</div>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label">Scene Break Pause (ms)</label>
+                                <input type="number" class="form-control" id="pause-scene-break" value="1500" min="0" step="100">
+                                <div class="form-text">Silence at a scene break (e.g. "***" in the book) on merge</div>
                             </div>
                         </div>
 
@@ -249,6 +275,11 @@
                                     <label class="form-label">Character Guide Section (characters)</label>
                                     <input type="number" class="form-control" id="character-guide-section-chars" value="110000" min="0" step="1000">
                                     <div class="form-text">Before the script is written, the LLM reads the book in sections of this size and builds a guide of who is who (names, roles, other ways the text refers to each character). Needs an LLM context of about 48k tokens for 110000. 0 = off.</div>
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label">Review Batch Size (entries)</label>
+                                    <input type="number" class="form-control" id="review-batch-size" value="25" min="1" max="200" step="1">
+                                    <div class="form-text">Script entries sent to the LLM per review call. Lower it if review replies are cut off at Max Tokens.</div>
                                 </div>
                             </div>
                             <div class="mb-3">
@@ -1209,12 +1240,19 @@
                 document.getElementById('tts-device').value = config.tts.device || 'auto';
                 document.getElementById('tts-language').value = config.tts.language || 'Russian';
                 document.getElementById('tts-russian-clone-engine').value = config.tts.russian_clone_engine || 'espeech';
+                document.getElementById('clone-instruct-mode').value = config.tts.clone_instruct_mode || 'line_and_traits';
+                if (config.tts.max_chunk_chars != null) {
+                    document.getElementById('max-chunk-chars').value = config.tts.max_chunk_chars;
+                }
+                if (config.tts.max_new_tokens != null) {
+                    document.getElementById('max-new-tokens').value = config.tts.max_new_tokens;
+                }
                 document.getElementById('parallel-workers').value = config.tts.parallel_workers || 16;
                 if (config.tts.batch_seed != null) {
                     document.getElementById('batch-seed').value = config.tts.batch_seed;
                 }
                 document.getElementById('compile-codec').checked = !!config.tts.compile_codec;
-                document.getElementById('batch-group-by-type').checked = !!config.tts.batch_group_by_type;
+                document.getElementById('batch-group-by-type').checked = config.tts.batch_group_by_type !== false;
                 document.getElementById('sub-batch-enabled').checked = config.tts.sub_batch_enabled !== false;
                 if (config.tts.sub_batch_min_size != null) {
                     document.getElementById('sub-batch-min-size').value = config.tts.sub_batch_min_size;
@@ -1230,6 +1268,9 @@
                 }
                 if (config.tts.pause_same_speaker_ms != null) {
                     document.getElementById('pause-same-speaker').value = config.tts.pause_same_speaker_ms;
+                }
+                if (config.tts.pause_scene_break_ms != null) {
+                    document.getElementById('pause-scene-break').value = config.tts.pause_scene_break_ms;
                 }
                 toggleTTSMode();
 
@@ -1294,6 +1335,9 @@
                     if (config.generation.character_guide_section_chars != null) {
                         document.getElementById('character-guide-section-chars').value = config.generation.character_guide_section_chars;
                     }
+                    if (config.generation.review_batch_size != null) {
+                        document.getElementById('review-batch-size').value = config.generation.review_batch_size;
+                    }
                     document.getElementById('narrator-voice-description').value = config.generation.narrator_voice_description || '';
                     if (config.generation.persona_voice_takes != null) {
                         document.getElementById('persona-voice-takes').value = config.generation.persona_voice_takes;
@@ -1357,6 +1401,7 @@
             document.getElementById('chunk-size').value = 3000;
             document.getElementById('max-tokens').value = 8192;
             document.getElementById('character-guide-section-chars').value = 110000;
+            document.getElementById('review-batch-size').value = 25;
             document.getElementById('narrator-voice-description').value = '';
             document.getElementById('persona-voice-takes').value = 3;
             document.getElementById('temperature').value = 0.6;
@@ -1408,8 +1453,12 @@
                     sub_batch_min_size: parseInt(document.getElementById('sub-batch-min-size').value) || 4,
                     sub_batch_ratio: parseFloat(document.getElementById('sub-batch-ratio').value) || 5,
                     sub_batch_max_items: parseInt(document.getElementById('sub-batch-max-items').value) || 0,
+                    clone_instruct_mode: document.getElementById('clone-instruct-mode').value,
+                    max_chunk_chars: Math.min(2000, Math.max(50, parseInt(document.getElementById('max-chunk-chars').value) || 500)),
+                    max_new_tokens: Math.min(8192, Math.max(256, parseInt(document.getElementById('max-new-tokens').value) || 2048)),
                     pause_between_speakers_ms: parseInt(document.getElementById('pause-between-speakers').value) || 500,
-                    pause_same_speaker_ms: parseInt(document.getElementById('pause-same-speaker').value) || 250
+                    pause_same_speaker_ms: parseInt(document.getElementById('pause-same-speaker').value) || 250,
+                    pause_scene_break_ms: (() => { const v = parseInt(document.getElementById('pause-scene-break').value); return isNaN(v) ? 1500 : Math.max(0, v); })()
                 },
                 prompts: {
                     system_prompt: document.getElementById('system-prompt').value,
@@ -1434,7 +1483,8 @@
                     banned_tokens: document.getElementById('banned-tokens').value
                         ? document.getElementById('banned-tokens').value.split(',').map(t => t.trim()).filter(t => t)
                         : [],
-                    merge_narrators: document.getElementById('merge-narrators').checked
+                    merge_narrators: document.getElementById('merge-narrators').checked,
+                    review_batch_size: Math.min(200, Math.max(1, parseInt(document.getElementById('review-batch-size').value) || 25))
                 }
             };
             try {
@@ -2543,10 +2593,21 @@
         };
 
         document.getElementById('btn-merge').addEventListener('click', async () => {
-             if (!await showConfirm("Merge all valid audio chunks into final audiobook?")) return;
+             // The server marks lines whose clip no longer matches their text or voice as pending.
+             let missing = 0;
+             try {
+                 const current = await API.get('/api/chunks');
+                 missing = current.filter(c => (c.text || '').trim() && c.status !== 'done').length;
+             } catch (e) {
+                 console.error("Could not check chunk status", e);
+             }
+             const question = missing
+                 ? `${missing} line(s) are not rendered or are out of date. Merge a PARTIAL PREVIEW without them? (Use Render Pending first for the final audiobook.)`
+                 : "Merge all audio chunks into the final audiobook?";
+             if (!await showConfirm(question)) return;
 
              try {
-                 await API.post('/api/merge', {});
+                 await API.post('/api/merge', { allow_partial: missing > 0 });
                  // Switch to Result tab and poll
                  document.querySelector('[data-tab="audio"]').click();
                  pollLogs('audio', 'audio-logs');

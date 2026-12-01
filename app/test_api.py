@@ -197,6 +197,7 @@ def test_save_pause_config_roundtrip():
             **original.get("tts", {}),
             "pause_between_speakers_ms": 1000,
             "pause_same_speaker_ms": 400,
+            "pause_scene_break_ms": 2200,
         },
         "prompts": original.get("prompts"),
         "generation": original.get("generation"),
@@ -217,6 +218,8 @@ def test_save_pause_config_roundtrip():
         raise TestFailure(f"pause_between_speakers_ms not persisted: {tts.get('pause_between_speakers_ms')}")
     if tts.get("pause_same_speaker_ms") != 400:
         raise TestFailure(f"pause_same_speaker_ms not persisted: {tts.get('pause_same_speaker_ms')}")
+    if tts.get("pause_scene_break_ms") != 2200:
+        raise TestFailure(f"pause_scene_break_ms not persisted: {tts.get('pause_scene_break_ms')}")
 
     # Restore original
     restore = {
@@ -226,6 +229,49 @@ def test_save_pause_config_roundtrip():
         "generation": original.get("generation"),
     }
     post("/api/config", json=restore)
+
+
+def test_save_review_batch_size_roundtrip():
+    r = get("/api/config")
+    assert_status(r, 200)
+    original = r.json()
+    base = {
+        "llm": original["llm"],
+        "tts": original.get("tts") or {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"},
+        "prompts": original.get("prompts"),
+    }
+    try:
+        r = post("/api/config", json={**base, "generation": {**(original.get("generation") or {}),
+                                                             "review_batch_size": 7}})
+        assert_status(r, 200)
+        saved = get("/api/config").json().get("generation", {}).get("review_batch_size")
+        if saved != 7:
+            raise TestFailure(f"review_batch_size not persisted: {saved}")
+        r = post("/api/config", json={**base, "generation": {**(original.get("generation") or {}),
+                                                             "review_batch_size": 0}})
+        assert_status(r, 422, "review_batch_size 0 must be rejected")
+    finally:
+        post("/api/config", json={**base, "generation": original.get("generation")})
+
+
+def test_save_tts_render_settings_roundtrip():
+    r = get("/api/config")
+    assert_status(r, 200)
+    original = r.json()
+    tts = original.get("tts") or {"mode": "external", "url": "http://127.0.0.1:7860", "device": "auto"}
+    base = {"llm": original["llm"], "prompts": original.get("prompts"), "generation": original.get("generation")}
+    try:
+        r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "reference_only",
+                                                      "max_chunk_chars": 350, "max_new_tokens": 1536}})
+        assert_status(r, 200)
+        saved = get("/api/config").json().get("tts", {})
+        got = (saved.get("clone_instruct_mode"), saved.get("max_chunk_chars"), saved.get("max_new_tokens"))
+        if got != ("reference_only", 350, 1536):
+            raise TestFailure(f"TTS render settings not persisted: {got}")
+        r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "_bad_mode_"}})
+        assert_status(r, 422, "an unknown clone_instruct_mode must be rejected")
+    finally:
+        post("/api/config", json={**base, "tts": tts})
 
 
 def test_pause_config_defaults():
@@ -616,6 +662,13 @@ def test_insert_chunk():
     if chunks[1].get("text") != "":
         raise TestFailure(f"Inserted chunk should have empty text, got: {chunks[1].get('text')}")
 
+    # Every chunk keeps a unique uid (audio files are named by it), also after an insert
+    uids = [c.get("uid") for c in chunks]
+    if not all(uids) or len(set(uids)) != len(uids):
+        raise TestFailure(f"Chunk uids missing or not unique after insert: {uids[:5]}...")
+    if {c.get("uid") for c in initial_chunks} != set(uids) - {chunks[1].get("uid")}:
+        raise TestFailure("Insert changed the uid of existing chunks")
+
     # Store index for cleanup in delete test
     shared["inserted_chunk_index"] = 1
 
@@ -680,6 +733,14 @@ def test_restore_chunk():
 
 
 # ── Section 8: Status Polling ────────────────────────────────
+
+def test_merge_request_schema():
+    # Only the request schema is checked: a valid request would overwrite the merged audiobook.
+    r = post("/api/merge", json={"allow_partial": [1]})
+    assert_status(r, 422, "allow_partial must be a boolean")
+    r = post("/api/merge_m4b", json={"allow_partial": [1]})
+    assert_status(r, 422, "allow_partial must be a boolean")
+
 
 def test_status_known_tasks():
     task_names = [
@@ -1230,6 +1291,8 @@ def run_all_tests():
     run_test("get_config", test_get_config)
     run_test("save_config_roundtrip", test_save_config_roundtrip)
     run_test("save_pause_config_roundtrip", test_save_pause_config_roundtrip)
+    run_test("save_review_batch_size_roundtrip", test_save_review_batch_size_roundtrip)
+    run_test("save_tts_render_settings_roundtrip", test_save_tts_render_settings_roundtrip)
     run_test("pause_config_defaults", test_pause_config_defaults)
     run_test("save_review_prompts_roundtrip", test_save_review_prompts_roundtrip)
     run_test("save_persona_prompts_roundtrip", test_save_persona_prompts_roundtrip)
@@ -1269,6 +1332,7 @@ def run_all_tests():
     run_test("restore_chunk", test_restore_chunk)
 
     section("Status Polling")
+    run_test("merge_request_schema", test_merge_request_schema)
     run_test("status_known_tasks", test_status_known_tasks)
     run_test("status_unknown_task", test_status_unknown_task)
 
