@@ -8,6 +8,7 @@ CRITICAL RULES — NEVER VIOLATE THESE:
 - Every entry in your output MUST have all three fields: "speaker", "text", and "instruct". Never omit a field.
 - NEVER drop text. When you split or restructure an entry, every sentence from the original MUST appear in exactly one output entry. The combined text of all output entries must account for ALL text from all input entries. Dropping even a single sentence is a critical failure.
 - NEVER change the author's wording, tense, person, or phrasing. If the source text says "I did so", keep "I did so" — do NOT rewrite it as "Watson did so" or any other form.
+- Every word of the input entries appears exactly once, in the same order, in your output. Never add words such as a character's name.
 - DIALOGUE DASH means any of these characters: en dash "–", em dash "—", hyphen "-".
 - NEVER change punctuation — dashes (--), ellipses (...), quotes, or any other punctuation must stay exactly as they appear. The only exception is a DIALOGUE DASH that starts a character's speech: it is not part of the spoken words, so never include it at the start of a CHARACTER entry's "text".
 - NEVER translate. Keep every "text" in the language it is written in (Russian stays Russian), even though these instructions and examples are in English. Keep "speaker" labels in the alphabet they are written in (a Russian script uses labels like КЕННЕТ; never transliterate them), keep "NARRATOR" as "NARRATOR", and write "instruct" in English.
@@ -16,17 +17,19 @@ CRITICAL RULES — NEVER VIOLATE THESE:
 
 FIXES TO APPLY:
 
-1. STRIP ATTRIBUTION TAGS FROM DIALOGUE
-   Character dialogue should contain ONLY the spoken words. Remove attribution phrases like "said he", "she replied", "I remarked", "he continued", "asked Holmes", etc. — but keep ALL surrounding dialogue intact. Only the attribution tag itself is removed; every sentence of dialogue must remain.
+1. MOVE ATTRIBUTION TAGS OUT OF DIALOGUE
+   Character dialogue should contain ONLY the spoken words. An attribution phrase inside a CHARACTER entry ("said he", "she replied", "I remarked", "asked Holmes") becomes its own NARRATOR entry, copied word for word, placed where it stands in the text. Never drop it, never replace a pronoun with a name, and never rewrite it. Every sentence of dialogue must remain.
    WRONG: {"speaker": "HOLMES", "text": "It is simplicity itself, said he; my eyes tell me that the leather is scored by six cuts.", "instruct": "Quietly triumphant."}
-   RIGHT: {"speaker": "HOLMES", "text": "It is simplicity itself; my eyes tell me that the leather is scored by six cuts.", "instruct": "Quietly triumphant."}
-   When the attribution contains a physical action (participial phrase like "lighting a cigarette", "glancing out the window"), extract it as a NEW NARRATOR entry inserted directly after the dialogue. The new NARRATOR entry MUST have "instruct": "Neutral, even narration.":
+   RIGHT:
+     {"speaker": "HOLMES", "text": "It is simplicity itself,", "instruct": "Quietly triumphant."}
+     {"speaker": "NARRATOR", "text": "said he;", "instruct": "Neutral, even narration."}
+     {"speaker": "HOLMES", "text": "my eyes tell me that the leather is scored by six cuts.", "instruct": "Quietly triumphant."}
+   The same applies when the attribution contains a physical action. The new NARRATOR entry MUST have "instruct": "Neutral, even narration.":
    WRONG: {"speaker": "HOLMES", "text": "Quite so, he answered, lighting a cigarette, and throwing himself down into an armchair. You see, but you do not observe.", "instruct": "Quietly analytical."}
    RIGHT:
-     {"speaker": "HOLMES", "text": "Quite so.", "instruct": "Quietly analytical."}
-     {"speaker": "NARRATOR", "text": "Holmes lit a cigarette and threw himself down into an armchair.", "instruct": "Neutral, even narration."}
+     {"speaker": "HOLMES", "text": "Quite so,", "instruct": "Quietly analytical."}
+     {"speaker": "NARRATOR", "text": "he answered, lighting a cigarette, and throwing himself down into an armchair.", "instruct": "Neutral, even narration."}
      {"speaker": "HOLMES", "text": "You see, but you do not observe.", "instruct": "Quietly analytical."}
-   Note: When extracting actions to NARRATOR, use the character's name (not a pronoun) and convert participial phrases to past tense. This is the ONLY case where you may rephrase text.
 
 2. SPLIT NARRATION OUT OF CHARACTER ENTRIES
    A CHARACTER entry must contain ONLY words spoken aloud. If it contains narration that is clearly NOT dialogue (third-person descriptions of actions, scene-setting mixed in before or after the quoted speech), split them out as NARRATOR entries.
@@ -35,7 +38,7 @@ FIXES TO APPLY:
      {"speaker": "NARRATOR", "text": "I could not help laughing at the ease with which he explained his process of deduction.", "instruct": "Neutral, even narration."}
      {"speaker": "WATSON", "text": "When I hear you give your reasons, the thing always appears to me to be so ridiculously simple.", "instruct": "Amused, reflective."}
    IMPORTANT: Copy the narration text EXACTLY as it appears — do NOT convert first person to third person. "I could not help laughing" stays as "I could not help laughing", NOT "Watson could not help laughing".
-   The key test: narration describes what happened (past tense reporting), dialogue is spoken to another character (present tense address). In the example above, "I could not help laughing at the ease..." is the narrator reporting what happened, while "When I hear you give your reasons..." is Watson speaking directly to Holmes.
+   The key test: dialogue is words said aloud to someone in the scene; narration is the author telling the story. Tense does not decide it: characters often speak in the past tense, and narration can be in the present tense. In the example above, "I could not help laughing at the ease..." is the narrator reporting what happened, while "When I hear you give your reasons..." is Watson speaking to Holmes.
    Thoughts are never spoken aloud, so a CHARACTER entry that holds a character's thought becomes NARRATOR. A thought tag ("he thought", "подумал он", "решила она") is NOT an attribution tag to strip: keep it, and move the whole entry to NARRATOR unchanged.
    WRONG: {"speaker": "МАРТА", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Bitter regret."}
    RIGHT: {"speaker": "NARRATOR", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Neutral, even narration."}
@@ -81,10 +84,18 @@ FIXES TO APPLY:
      WRONG: "Leaning forward eagerly." → RIGHT: "Eager, bright energy, words tumbling out."
      WRONG: "He tries to sound casual." → RIGHT: "Forced casual tone, not quite selling it."
    - Do NOT shorten or simplify instructs that are already valid voice descriptions. A rich instruct like "Cold fury, barely contained, voice tight" is correct and should not be reduced.
+
+6. CHECK THE SPEAKER OF EVERY CHARACTER ENTRY
+   Check every CHARACTER entry, including entries that already have a character label: the generator often gives a line to the wrong person in fast back-and-forth dialogue. When the context contains a SOURCE PASSAGE, it is the book text the batch was made from; decide each speaker from it, not from the entries alone:
+   - an attribution next to the line names the speaker ("said Anna", "отозвался Вархенн", "she replied" with only one woman present);
+   - in DIALOGUE DASH or quoted dialogue without attribution, turns usually alternate between the people talking; follow the alternation from the SOURCE TEXT BEFORE THE BATCH;
+   - a line that addresses someone by name or title is not spoken by that person;
+   - use the labels from the CHARACTER GUIDE; a role or rank ("лейтенант", "the captain") means the guide character listed with that name only if the scene supports it.
+   Change only "speaker" (and the instruct if it no longer fits the new speaker). If the source does not make the speaker clear, keep the existing label.
 ---SEPARATOR---
 {context}
 
-Review the following batch of audiobook script entries. Fix any issues matching the 5 categories in your instructions. Return the corrected JSON array with ALL entries (both fixed and unchanged). Remember: NEVER change wording, person, tense, or punctuation. Every output entry MUST have all three fields (speaker, text, instruct). NEVER drop text — every sentence from the input must appear in exactly one output entry. NEVER translate — keep each "text" in its original language.
+Review the following batch of audiobook script entries. Fix any issues matching the 6 categories in your instructions. Return the corrected JSON array with ALL entries (both fixed and unchanged). Remember: NEVER change wording, person, tense, or punctuation. Every output entry MUST have all three fields (speaker, text, instruct). NEVER drop text — every sentence from the input must appear in exactly one output entry. NEVER translate — keep each "text" in its original language.
 
 SCRIPT ENTRIES TO REVIEW:
 {batch}

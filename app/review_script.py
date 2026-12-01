@@ -7,10 +7,21 @@ import hashlib
 import openai
 from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
-from generate_script import clean_json_string, repair_json_array, salvage_json_entries
+from book_structure import is_structure
+from generate_script import parse_script_reply
+from script_check import carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
+# Ranges of the script that the last review could not review, for a retry.
+REVIEW_FAILED_PATH = os.path.join(os.path.dirname(__file__), "..", "review_failed.json")
+REVIEW_FORMAT_VERSION = "review-v3"
+SCRIPT_SOURCES_PATH = os.path.join(os.path.dirname(__file__), "..", "script_sources.json")
+GUIDE_PATH = os.path.join(os.path.dirname(__file__), "..", "character_guide.json")
+# CLAUDE CODE: Source text before the batch's own passage that the reviewer
+# sees, so the turns of a dialogue that started earlier can be followed.
+PRECEDING_SOURCE_CHARS = 600
+_FAILED_MARK = "_review_failed"
 
 
 class LLMUnavailableError(Exception):
@@ -44,7 +55,8 @@ def merge_consecutive_narrators(entries, max_merged_length=800):
     while i < len(entries):
         entry = entries[i]
 
-        if entry.get("speaker") != "NARRATOR" or _is_section_break(entry.get("text", "")):
+        if (entry.get("speaker") != "NARRATOR" or is_structure(entry)
+                or _is_section_break(entry.get("text", ""))):
             merged.append(entry)
             i += 1
             continue
@@ -57,7 +69,7 @@ def merge_consecutive_narrators(entries, max_merged_length=800):
 
         while j < len(entries):
             next_entry = entries[j]
-            if next_entry.get("speaker") != "NARRATOR":
+            if next_entry.get("speaker") != "NARRATOR" or is_structure(next_entry):
                 break
             if next_entry.get("instruct", "") != instruct:
                 break
@@ -70,11 +82,16 @@ def merge_consecutive_narrators(entries, max_merged_length=800):
             run_count += 1
             j += 1
 
-        merged.append({
+        merged_entry = {
             "speaker": "NARRATOR",
             "text": combined_text,
             "instruct": instruct
-        })
+        }
+        if "src" in entry:
+            merged_entry["src"] = entry["src"]
+        if any(e.get(_FAILED_MARK) for e in entries[i:j]):
+            merged_entry[_FAILED_MARK] = True
+        merged.append(merged_entry)
         if run_count > 1:
             merges += run_count - 1
         i = j
@@ -87,7 +104,12 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  system_prompt=None, user_prompt_template=None,
                  max_tokens=8000, temperature=0.4, top_p=0.8, top_k=0,
                  min_p=0, presence_penalty=0.0, banned_tokens=None):
-    """Send a batch of script entries through the LLM for review and correction."""
+    """Send a batch of script entries through the LLM for review and correction.
+
+    Returns the corrected entries, or None when every reply was cut off,
+    unreadable, missing a field or did not carry exactly the batch's words
+    (see review_problems). Raises LLMUnavailableError when the API keeps failing.
+    """
     sys_prompt = system_prompt or REVIEW_SYSTEM_PROMPT
     usr_template = user_prompt_template or REVIEW_USER_PROMPT
 
@@ -98,145 +120,156 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
     if previous_tail:
         context_parts.append("\nPrevious batch ended with:")
         for entry in previous_tail:
-            context_parts.append(json.dumps(entry, ensure_ascii=False))
+            context_parts.append(json.dumps(_llm_view(entry), ensure_ascii=False))
 
     # Optional extra context (e.g. source snippet or surrounding entries)
     if source_context:
         context_parts.append(f"\nADDITIONAL REVIEW CONTEXT:\n{source_context}")
 
     context = "\n".join(context_parts)
-    batch_json = json.dumps(batch_entries, indent=2, ensure_ascii=False)
+    batch_json = json.dumps([_llm_view(e) for e in batch_entries], indent=2, ensure_ascii=False)
     user_prompt = usr_template.format(context=context, batch=batch_json)
 
     for attempt in range(max_retries + 1):
         try:
-            try:
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    temperature=temperature,
-                    top_p=top_p,
-                    presence_penalty=presence_penalty,
-                    max_tokens=max_tokens,
-                    extra_body={} if is_gemini_model(model_name) else {
-                        k: v for k, v in {
-                            "top_k": top_k if top_k else None,
-                            "min_p": min_p if min_p else None,
-                            "banned_tokens": banned_tokens if banned_tokens else None,
-                        }.items() if v is not None
-                    }
-                )
-            except openai.APIError as e:
-                print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
-                if attempt < max_retries:
-                    continue
-                raise LLMUnavailableError(str(e)) from e
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=temperature,
+                top_p=top_p,
+                presence_penalty=presence_penalty,
+                max_tokens=max_tokens,
+                extra_body={} if is_gemini_model(model_name) else {
+                    k: v for k, v in {
+                        "top_k": top_k if top_k else None,
+                        "min_p": min_p if min_p else None,
+                        "banned_tokens": banned_tokens if banned_tokens else None,
+                    }.items() if v is not None
+                }
+            )
+        except openai.APIError as e:
+            print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
+            if attempt < max_retries:
+                continue
+            raise LLMUnavailableError(str(e)) from e
 
-            choice = response.choices[0]
-            text = choice.message.content.strip()
-            finish_reason = choice.finish_reason
-            usage = getattr(response, 'usage', None)
+        choice = response.choices[0]
+        text = (choice.message.content or "").strip()
+        finish_reason = choice.finish_reason
+        usage = getattr(response, 'usage', None)
 
-            # Log raw response
-            log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
-            os.makedirs(log_dir, exist_ok=True)
-            log_path = os.path.join(log_dir, "review_responses.log")
-            with open(log_path, "a", encoding="utf-8") as lf:
-                lf.write(f"\n{'='*80}\n")
-                lf.write(f"BATCH {batch_num}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
-                if usage:
-                    lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
-                lf.write(f"{'─'*80}\n")
-                lf.write(text)
-                lf.write(f"\n{'='*80}\n")
-
-            print(f"  finish_reason={finish_reason}", end="")
+        # Log raw response
+        log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "review_responses.log")
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"\n{'=' * 80}\n")
+            lf.write(f"BATCH {batch_num}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
             if usage:
-                print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
-            print()
+                lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
+            lf.write(f"{'-' * 80}\n")
+            lf.write(text)
+            lf.write(f"\n{'=' * 80}\n")
 
-            if finish_reason == "length":
-                print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens or reducing batch size.")
+        print(f"  finish_reason={finish_reason}", end="")
+        if usage:
+            print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
+        print()
 
-        except LLMUnavailableError:
-            raise
-        except Exception as e:
-            print(f"Error reading LLM response (attempt {attempt + 1}): {e}")
-            if attempt < max_retries:
-                continue
-            return None
+        if finish_reason == "length":
+            problems = [f"reply cut off at max_tokens={max_tokens}; consider a smaller review batch size"]
+        else:
+            entries = parse_script_reply(text)
+            problems = review_problems(batch_entries, entries)
+            if not problems:
+                if attempt > 0:
+                    print(f"  Succeeded on retry {attempt + 1}")
+                return entries
 
-        # Clean and parse JSON response
-        json_text = clean_json_string(text)
-
-        if not json_text:
-            print(f"Warning: Could not find JSON array in batch {batch_num} response (attempt {attempt + 1})")
-            if attempt < max_retries:
-                print("Retrying...")
-                continue
-            print(f"Response preview: {text[:300]}...")
-            return None
-
-        entries = repair_json_array(json_text)
-
-        if entries and len(entries) > 0:
-            if attempt > 0:
-                print(f"  Succeeded on retry {attempt + 1}")
-            return entries
-
-        print(f"Warning: Could not parse batch {batch_num} response as JSON (attempt {attempt + 1})")
-
+        print(f"  Reply for batch {batch_num} rejected (attempt {attempt + 1} of {max_retries + 1}):")
+        for problem in problems[:5]:
+            print(f"    - {problem}")
         if attempt < max_retries:
-            print("Retrying...")
-
-        # Last resort
-        salvaged = salvage_json_entries(json_text)
-        if salvaged:
-            print(f"Regex-salvaged {len(salvaged)} entries from malformed response")
-            return salvaged
-
+            print("  Retrying...")
     return None
 
 
-def normalize_text(text):
-    """Normalize text for comparison: lowercase, collapse whitespace, strip punctuation."""
-    text = text.lower()
-    text = re.sub(r'[^\w\s]', '', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text
+def _llm_view(entry):
+    return {k: entry.get(k) for k in ("speaker", "text", "instruct")}
 
 
-def check_text_loss(original_entries, corrected_entries, threshold=0.95, upper_bound=None):
-    """Check if corrected entries lost or gained significant text.
+def source_evidence(batch, source_chunks, guide):
+    """Prompt text with the book passage `batch` was made from, the text just
+    before it, and the character guide entries for the people involved.
+    Returns "" when the batch has no source ids or its words do not match the
+    saved source (e.g. a script loaded from elsewhere)."""
+    ids = sorted({e["src"] for e in batch if isinstance(e.get("src"), int)})
+    if not ids or not source_chunks or ids[-1] >= len(source_chunks) or ids[0] < 0:
+        return ""
+    source = "\n\n".join(source_chunks[ids[0]:ids[-1] + 1])
+    located = locate_passage(source, batch)
+    if not located:
+        return ""
+    start, end = located
+    before = source[:start]
+    if len(before) < PRECEDING_SOURCE_CHARS and ids[0] > 0:
+        before = source_chunks[ids[0] - 1] + "\n\n" + before
+    before = before[-PRECEDING_SOURCE_CHARS:]
+    passage = source[start:end]
 
-    Returns (passed, original_text, corrected_text, ratio).
-    passed is True if the corrected word count ratio falls within
-    [threshold, upper_bound]. If upper_bound is None, it defaults to
-    1.0 + (1.0 - threshold), i.e. symmetric around 1.0.
+    parts = []
+    if before.strip():
+        parts.append("SOURCE TEXT BEFORE THE BATCH (context only):\n" + before.strip())
+    parts.append("SOURCE PASSAGE OF THIS BATCH (the book text these entries were made from):\n" + passage)
+    cast = _relevant_cast(batch, before + " " + passage, guide)
+    if cast:
+        from character_guide import format_guide_for_chunk
+        parts.append("CHARACTER GUIDE (people in or near this passage; use these labels as \"speaker\"):\n"
+                     + format_guide_for_chunk(cast))
+    return "\n\n".join(parts)
+
+
+def _relevant_cast(batch, text, guide):
+    """Guide entries for the batch's speakers and for characters named in `text`."""
+    speakers = {e.get("speaker") for e in batch}
+    text_words = set(words(text))
+
+    def named(name):
+        # Russian names are inflected ("Кеннет" -> "Кеннету"), so a name word
+        # matches any text word that starts with it minus its last two letters.
+        name_words = words(name)
+        return bool(name_words) and all(
+            any(t.startswith(w if len(w) <= 4 else w[:max(4, len(w) - 2)]) for t in text_words)
+            for w in name_words)
+
+    return [entry for entry in guide or []
+            if entry.get("label") in speakers
+            or any(named(n) for n in [entry.get("label", "")] + list(entry.get("also_called", [])))]
+
+
+def _load_review_sources():
+    """(source chunks saved by generate_script, character guide) - either may be empty."""
+    sources = _load_json(SCRIPT_SOURCES_PATH) or {}
+    guide = _load_json(GUIDE_PATH) or {}
+    return list(sources.get("chunks", [])), list(guide.get("guide", []))
+
+
+def review_problems(original_entries, corrected_entries):
+    """Why a review reply cannot replace `original_entries` (empty list = accept).
+
+    The reply may move, split and merge text and change speakers and
+    instructs, but must keep exactly the original words in order.
     """
-    orig_words = []
-    for e in original_entries:
-        orig_words.extend(normalize_text(e.get("text", "")).split())
-
-    corr_words = []
-    for e in corrected_entries:
-        corr_words.extend(normalize_text(e.get("text", "")).split())
-
-    if not orig_words:
-        return True, "", "", 1.0
-
-    orig_joined = " ".join(orig_words)
-    corr_joined = " ".join(corr_words)
-
-    ratio = len(corr_words) / len(orig_words) if orig_words else 1.0
-
-    if upper_bound is None:
-        upper_bound = 1.0 + (1.0 - threshold)
-    passed = threshold <= ratio <= upper_bound
-    return passed, orig_joined, corr_joined, ratio
+    if not corrected_entries:
+        return ["no JSON array in the reply"]
+    problems = entry_problems(corrected_entries)
+    if problems:
+        return problems
+    source = " ".join(e.get("text", "") for e in original_entries)
+    return coverage_problems(source, corrected_entries)
 
 
 def diff_entries(original, corrected):
@@ -264,26 +297,58 @@ def diff_entries(original, corrected):
     return stats
 
 
-def _load_review_progress(fingerprint):
-    """Return the saved review state for this exact input and settings, else None."""
-    if not os.path.exists(REVIEW_PROGRESS_PATH):
+def plan_review_batches(entries, batch_size, spans=None):
+    """(start, end) index ranges of entries to review, at most batch_size entries each.
+
+    Structure records (scene breaks, headings) are never sent to the LLM and a
+    batch never spans one, so the LLM cannot merge text across it. `spans`
+    limits the plan to those ranges (used to retry failed batches).
+    """
+    batch_size = max(1, int(batch_size))
+    batches = []
+    for span_start, span_end in spans or [(0, len(entries))]:
+        start = None
+        for i in range(span_start, span_end + 1):
+            boundary = i == span_end or is_structure(entries[i])
+            if start is not None and (boundary or i - start == batch_size):
+                batches.append((start, i))
+                start = None
+            if start is None and not boundary:
+                start = i
+    return batches
+
+
+def _sha(data):
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _load_json(path):
+    if not os.path.exists(path):
         return None
     try:
-        with open(REVIEW_PROGRESS_PATH, "r", encoding="utf-8") as f:
-            progress = json.load(f)
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
     except (json.JSONDecodeError, ValueError, OSError) as e:
-        print(f"Warning: ignoring unreadable review checkpoint ({e})")
+        print(f"Warning: ignoring unreadable {os.path.basename(path)} ({e})")
         return None
-    if progress.get("fingerprint") != fingerprint:
-        print("Ignoring review checkpoint from a different script or review settings.")
-        return None
-    return progress
 
 
 def _stop_for_unavailable_llm(batch_num, total_batches, error):
     print(f"\nError: LLM API unavailable at batch {batch_num}/{total_batches}: {error}")
     print("Progress is saved; run the review again to resume from this batch.")
     sys.exit(1)
+
+
+def _failed_ranges(entries):
+    """Contiguous runs of entries marked as left unreviewed, as (start, end) ranges."""
+    ranges = []
+    for i, entry in enumerate(entries):
+        if entry.get(_FAILED_MARK):
+            if ranges and ranges[-1][1] == i:
+                ranges[-1][1] = i + 1
+            else:
+                ranges.append([i, i + 1])
+    return ranges
 
 
 def main():
@@ -303,16 +368,6 @@ def main():
         entries = json.load(f)
 
     print(f"Loaded {len(entries)} script entries for review")
-
-    # Load source text if provided (mode 2 prep)
-    source_text = None
-    if args.source:
-        if os.path.exists(args.source):
-            with open(args.source, "r", encoding="utf-8") as f:
-                source_text = f.read()
-            print(f"Loaded source text: {len(source_text)} chars")
-        else:
-            print(f"Warning: Source file not found: {args.source}")
 
     # Load config
     config_path = os.environ.get("ALEXANDRIA_CONFIG_PATH", os.path.join(os.path.dirname(__file__), "config.json"))
@@ -337,76 +392,80 @@ def main():
     review_usr = prompts_config.get("review_user_prompt") or REVIEW_USER_PROMPT
 
     generation_config = config.get("generation", {})
-    batch_size = generation_config.get("review_batch_size", 25)
-    max_tokens = generation_config.get("max_tokens", 8192)
-    temperature = generation_config.get("temperature", 0.4)
-    top_p = generation_config.get("top_p", 0.8)
-    top_k = generation_config.get("top_k", 20)
-    min_p = generation_config.get("min_p", 0)
-    presence_penalty = generation_config.get("presence_penalty", 0.0)
-    banned_tokens = generation_config.get("banned_tokens", [])
+    batch_size = max(1, int(generation_config.get("review_batch_size", 25)))
+    sampling = {
+        "max_tokens": generation_config.get("max_tokens", 8192),
+        "temperature": generation_config.get("temperature", 0.4),
+        "top_p": generation_config.get("top_p", 0.8),
+        "top_k": generation_config.get("top_k", 20),
+        "min_p": generation_config.get("min_p", 0),
+        "presence_penalty": generation_config.get("presence_penalty", 0.0),
+        "banned_tokens": generation_config.get("banned_tokens", []),
+    }
+    merge_narrators_enabled = generation_config.get("merge_narrators", False)
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
-    print(f"Batch size: {batch_size} entries, Max tokens: {max_tokens}")
-    if banned_tokens:
-        print(f"Banned tokens: {banned_tokens}")
+    print(f"Batch size: {batch_size} entries, Max tokens: {sampling['max_tokens']}")
+    if sampling["banned_tokens"]:
+        print(f"Banned tokens: {sampling['banned_tokens']}")
 
     client = OpenAI(base_url=base_url, api_key=api_key)
 
-    all_corrected = []
-    total_stats = {
-        "text_changed": 0,
-        "speaker_changed": 0,
-        "instruct_changed": 0,
-        "entries_added": 0,
-        "entries_removed": 0,
-        "batches_failed": 0,
+    window = max(1, args.context_window) if args.context_window and args.context_window > 0 else 0
+    settings = {
+        "format": REVIEW_FORMAT_VERSION, "model": model_name, "system_prompt": review_sys,
+        "user_prompt": review_usr, "sampling": sampling, "batch_size": batch_size,
+        "context_window": window, "merge_narrators": merge_narrators_enabled,
     }
+    settings_sha = _sha(settings)
 
-    review_mode = f"context:{args.context_window}" if args.context_window and args.context_window > 0 else "plain"
-    fingerprint = hashlib.sha256(
-        f"{review_mode}\n{batch_size}\n{json.dumps(entries, ensure_ascii=False, sort_keys=True)}".encode("utf-8")
-    ).hexdigest()
-    completed_batches = 0
-    resume_tail = None
-    progress = _load_review_progress(fingerprint)
-    if progress:
-        completed_batches = int(progress.get("completed_batches", 0))
-        all_corrected = list(progress.get("all_corrected", []))
-        total_stats.update(progress.get("total_stats", {}))
-        resume_tail = progress.get("previous_tail")
-        print(f"Resuming from checkpoint: {completed_batches} batch(es) already reviewed")
+    # CLAUDE CODE: A previous partial review leaves a record of the batches it
+    # could not review. If the script is still exactly what that review wrote
+    # (and the settings are the same), only those ranges are reviewed again.
+    retry = _load_json(REVIEW_FAILED_PATH)
+    spans = None
+    if retry and retry.get("script_sha") == _sha(entries) and retry.get("settings_sha") == settings_sha:
+        spans = [tuple(r) for r in retry.get("ranges", [])]
+        print(f"Retrying the {len(spans)} part(s) a previous review could not review: "
+              + ", ".join(f"entries {s + 1}-{e}" for s, e in spans))
 
-    def save_progress(batches_done, tail):
-        # CLAUDE CODE: Called before each new batch, so the checkpoint holds
-        # every batch finished so far. The last batch needs no checkpoint
-        # because the final script is written right after the loop.
-        atomic_json_write({
-            "fingerprint": fingerprint,
-            "completed_batches": batches_done,
-            "all_corrected": all_corrected,
-            "total_stats": total_stats,
-            "previous_tail": tail,
-        }, REVIEW_PROGRESS_PATH)
-
-    if args.context_window and args.context_window > 0:
-        window = max(1, args.context_window)
-        total_batches = max(1, (len(entries) + batch_size - 1) // batch_size)
+    batches = plan_review_batches(entries, batch_size, spans)
+    total_batches = len(batches)
+    if window:
         print(f"Contextual review mode enabled: batching ~{batch_size} entries per LLM call with +/-{window} neighbors")
+    print(f"Split into {total_batches} batches of up to {batch_size} entries")
 
-        previous_tail = resume_tail
-        for batch_index, start in enumerate(range(0, len(entries), batch_size), 1):
-            if batch_index <= completed_batches:
-                continue
-            save_progress(batch_index - 1, previous_tail)
-            end = min(len(entries), start + batch_size)
-            batch = entries[start:end]
-            before = entries[max(0, start - window):start]
-            after = entries[end:min(len(entries), end + window)]
+    source_chunks, guide = _load_review_sources()
+    if source_chunks:
+        print(f"Using the book passages of {len(source_chunks)} script chunks and a character guide of "
+              f"{len(guide)} characters as review evidence")
+    else:
+        print("No saved source passages (script_sources.json); reviewing from the script entries alone")
 
-            print(f"\nReviewing batch {batch_index}/{total_batches} ({len(batch)} entries)...")
+    fingerprint = _sha({"settings": settings, "entries": entries, "batches": batches,
+                        "sources": source_chunks, "guide": guide})
+    progress = _load_json(REVIEW_PROGRESS_PATH)
+    results = []
+    if progress and progress.get("fingerprint") == fingerprint:
+        results = list(progress.get("results", []))
+        print(f"Resuming from checkpoint: {len(results)} batch(es) already reviewed")
+    elif progress:
+        print("Ignoring review checkpoint made from a different script, model, prompt or settings.")
 
+    def save_progress():
+        atomic_json_write({"fingerprint": fingerprint, "results": results}, REVIEW_PROGRESS_PATH)
+
+    for batch_index, (start, end) in enumerate(batches, 1):
+        if batch_index <= len(results):
+            continue
+        save_progress()
+        batch = entries[start:end]
+        print(f"\nReviewing batch {batch_index}/{total_batches} (entries {start + 1}-{end})...")
+
+        if window:
+            before = [e for e in entries[max(0, start - window):start] if not is_structure(e)]
+            after = [e for e in entries[end:end + window] if not is_structure(e)]
             contextual_lines = [
                 "Contextual batch review mode.",
                 "The 'SCRIPT ENTRIES TO REVIEW' below is your TARGET BATCH.",
@@ -414,174 +473,106 @@ def main():
             ]
             if before:
                 contextual_lines.append("\n--- PREVIOUS ENTRIES (Context Only) ---")
-                contextual_lines.extend(json.dumps(e, ensure_ascii=False) for e in before)
+                contextual_lines.extend(json.dumps(_llm_view(e), ensure_ascii=False) for e in before)
             if after:
                 contextual_lines.append("\n--- NEXT ENTRIES (Context Only) ---")
-                contextual_lines.extend(json.dumps(e, ensure_ascii=False) for e in after)
+                contextual_lines.extend(json.dumps(_llm_view(e), ensure_ascii=False) for e in after)
+            previous_tail, source_context = None, "\n".join(contextual_lines)
+        else:
+            # The previous batch's reviewed entries when it directly precedes this one.
+            if batch_index > 1 and batches[batch_index - 2][1] == start and results[-1]:
+                previous_tail = results[-1][-2:]
+            else:
+                previous_tail = [e for e in entries[max(0, start - 2):start] if not is_structure(e)]
+            source_context = None
+        evidence = source_evidence(batch, source_chunks, guide)
+        if evidence:
+            source_context = f"{source_context}\n\n{evidence}" if source_context else evidence
 
-            try:
-                corrected = review_batch(
-                    client, model_name, batch, batch_index, total_batches,
-                    previous_tail=None,  # contextual mode uses explicit before/after window instead
-                    source_context="\n".join(contextual_lines),
-                    system_prompt=review_sys,
-                    user_prompt_template=review_usr,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    presence_penalty=presence_penalty,
-                    banned_tokens=banned_tokens
-                )
-            except LLMUnavailableError as e:
-                _stop_for_unavailable_llm(batch_index, total_batches, e)
+        try:
+            corrected = review_batch(
+                client, model_name, batch, batch_index, total_batches,
+                previous_tail=previous_tail,
+                source_context=source_context,
+                system_prompt=review_sys,
+                user_prompt_template=review_usr,
+                max_tokens=sampling["max_tokens"],
+                temperature=sampling["temperature"],
+                top_p=sampling["top_p"],
+                top_k=sampling["top_k"],
+                min_p=sampling["min_p"],
+                presence_penalty=sampling["presence_penalty"],
+                banned_tokens=sampling["banned_tokens"],
+            )
+        except LLMUnavailableError as e:
+            _stop_for_unavailable_llm(batch_index, total_batches, e)
 
-            if corrected is None:
-                print(f"  FAILED — keeping original entries for batch {batch_index}")
-                all_corrected.extend(batch)
-                total_stats["batches_failed"] += 1
-                previous_tail = batch[-2:] if len(batch) >= 2 else batch
-                continue
-
-            passed, orig_text, corr_text, ratio = check_text_loss(batch, corrected, threshold=0.95, upper_bound=1.15)
-            if not passed:
-                print(f"  WARNING: Text length mismatch (loss or gain)! Word ratio: {ratio:.2f} (acceptable range: 0.95-1.15)")
-                print(f"  Original words: {len(orig_text.split())}, Corrected words: {len(corr_text.split())}")
-                print(f"  Keeping original entries for batch {batch_index} to prevent data corruption.")
-                all_corrected.extend(batch)
-                total_stats["batches_failed"] += 1
-                previous_tail = batch[-2:] if len(batch) >= 2 else batch
-                continue
-
+        if corrected is None:
+            print(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
+        else:
+            carry_field(batch, corrected, "src")
             stats = diff_entries(batch, corrected)
-            entry_diff = len(corrected) - len(batch)
-
-            if entry_diff > 0:
-                total_stats["entries_added"] += entry_diff
-            elif entry_diff < 0:
-                total_stats["entries_removed"] += abs(entry_diff)
-
-            total_stats["text_changed"] += stats["text_changed"]
-            total_stats["speaker_changed"] += stats["speaker_changed"]
-            total_stats["instruct_changed"] += stats["instruct_changed"]
-
             changes = stats["text_changed"] + stats["speaker_changed"] + stats["instruct_changed"]
-            if changes > 0 or entry_diff != 0:
-                print(f"  Changes: {stats['text_changed']} text, {stats['speaker_changed']} speaker, {stats['instruct_changed']} instruct", end="")
-                if entry_diff > 0:
-                    print(f", +{entry_diff} entries (split)")
-                elif entry_diff < 0:
-                    print(f", {entry_diff} entries (merge)")
-                else:
-                    print()
+            entry_diff = len(corrected) - len(batch)
+            if changes or entry_diff:
+                print(f"  Changes: {stats['text_changed']} text, {stats['speaker_changed']} speaker, "
+                      f"{stats['instruct_changed']} instruct, {entry_diff:+d} entries")
             else:
                 print("  No changes")
+        results.append(corrected)
 
-            all_corrected.extend(corrected)
-            previous_tail = corrected[-2:] if len(corrected) >= 2 else corrected
-    else:
-        # Split entries into batches
-        batches = []
-        for i in range(0, len(entries), batch_size):
-            batches.append(entries[i:i + batch_size])
-
-        total_batches = len(batches)
-        print(f"Split into {total_batches} batches of ~{batch_size} entries")
-
-        previous_tail = resume_tail
-
-        for i, batch in enumerate(batches, 1):
-            if i <= completed_batches:
-                continue
-            save_progress(i - 1, previous_tail)
-            print(f"\nReviewing batch {i}/{total_batches} ({len(batch)} entries)...")
-
-            try:
-                corrected = review_batch(
-                    client, model_name, batch, i, total_batches,
-                    previous_tail=previous_tail,
-                    source_context=None,  # Mode 2: would pass source text chunk here
-                    system_prompt=review_sys,
-                    user_prompt_template=review_usr,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    presence_penalty=presence_penalty,
-                    banned_tokens=banned_tokens
-                )
-            except LLMUnavailableError as e:
-                _stop_for_unavailable_llm(i, total_batches, e)
-
-            if corrected is None:
-                print(f"  FAILED — keeping original entries for batch {i}")
-                all_corrected.extend(batch)
-                total_stats["batches_failed"] += 1
-                previous_tail = batch[-2:] if len(batch) >= 2 else batch
-                continue
-
-            # Text-loss safety check
-            passed, orig_text, corr_text, ratio = check_text_loss(batch, corrected)
-            if not passed:
-                print(f"  WARNING: Text length mismatch (loss or gain)! Word ratio: {ratio:.2f} (acceptable range: 0.95-1.05)")
-                print(f"  Original words: {len(orig_text.split())}, Corrected words: {len(corr_text.split())}")
-                print(f"  Keeping original entries for batch {i} to prevent data corruption.")
-                all_corrected.extend(batch)
-                total_stats["batches_failed"] += 1
-                previous_tail = batch[-2:] if len(batch) >= 2 else batch
-                continue
-
-            # Diff stats
+    # Splice reviewed batches into the script; a failed batch keeps its
+    # original entries, marked so its range can be recorded for a retry.
+    output = []
+    total_stats = {"text_changed": 0, "speaker_changed": 0, "instruct_changed": 0,
+                   "entries_added": 0, "entries_removed": 0}
+    failed_batches = []
+    cursor = 0
+    for batch_index, ((start, end), corrected) in enumerate(zip(batches, results), 1):
+        output.extend(entries[cursor:start])
+        batch = entries[start:end]
+        if corrected is None:
+            failed_batches.append((batch_index, start, end))
+            output.extend(dict(e, **{_FAILED_MARK: True}) for e in batch)
+        else:
             stats = diff_entries(batch, corrected)
-            entry_diff = len(corrected) - len(batch)
-
-            if entry_diff > 0:
-                total_stats["entries_added"] += entry_diff
-            elif entry_diff < 0:
-                total_stats["entries_removed"] += abs(entry_diff)
-
-            total_stats["text_changed"] += stats["text_changed"]
-            total_stats["speaker_changed"] += stats["speaker_changed"]
-            total_stats["instruct_changed"] += stats["instruct_changed"]
-
-            changes = stats["text_changed"] + stats["speaker_changed"] + stats["instruct_changed"]
-            if changes > 0 or entry_diff != 0:
-                print(f"  Changes: {stats['text_changed']} text, {stats['speaker_changed']} speaker, {stats['instruct_changed']} instruct", end="")
-                if entry_diff > 0:
-                    print(f", +{entry_diff} entries (splits)")
-                elif entry_diff < 0:
-                    print(f", {entry_diff} entries (merges)")
-                else:
-                    print()
-            else:
-                print(f"  No changes")
-
-            all_corrected.extend(corrected)
-            previous_tail = corrected[-2:] if len(corrected) >= 2 else corrected
+            for key in ("text_changed", "speaker_changed", "instruct_changed"):
+                total_stats[key] += stats[key]
+            diff = len(corrected) - len(batch)
+            total_stats["entries_added" if diff > 0 else "entries_removed"] += abs(diff)
+            output.extend(corrected)
+        cursor = end
+    output.extend(entries[cursor:])
 
     # CLAUDE CODE: The review LLM can introduce mixed-alphabet labels too, and
     # this also repairs scripts generated before generate_script fixed them.
     # Runs before narrator merging, which only merges entries labelled NARRATOR.
-    for old, new in fix_mixed_script_speakers(all_corrected).items():
+    for old, new in fix_mixed_script_speakers(output).items():
         print(f"Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
 
     # Post-processing: merge consecutive NARRATOR entries with same instruct
-    merge_narrators_enabled = generation_config.get("merge_narrators", False)
     narrator_merges = 0
     if merge_narrators_enabled:
-        pre_merge_count = len(all_corrected)
-        all_corrected, narrator_merges = merge_consecutive_narrators(all_corrected, max_merged_length=800)
+        pre_merge_count = len(output)
+        output, narrator_merges = merge_consecutive_narrators(output, max_merged_length=800)
         if narrator_merges > 0:
             print(f"\nPost-processing: merged {narrator_merges} consecutive narrator entries "
-                  f"({pre_merge_count} -> {len(all_corrected)} entries)")
+                  f"({pre_merge_count} -> {len(output)} entries)")
     else:
         print("\nNarrator merging: disabled (enable in Setup > Advanced)")
 
-    # Write corrected script
-    with open(script_path, "w", encoding="utf-8") as f:
-        json.dump(all_corrected, f, indent=2, ensure_ascii=False)
+    failed_ranges = _failed_ranges(output)
+    for entry in output:
+        entry.pop(_FAILED_MARK, None)
+
+    # Write the script before clearing the checkpoint, so a crash in between
+    # can only cause the review to be redone.
+    atomic_json_write(output, script_path)
+    if failed_ranges:
+        atomic_json_write({"script_sha": _sha(output), "settings_sha": settings_sha,
+                           "ranges": failed_ranges}, REVIEW_FAILED_PATH)
+    elif os.path.exists(REVIEW_FAILED_PATH):
+        os.remove(REVIEW_FAILED_PATH)
     if os.path.exists(REVIEW_PROGRESS_PATH):
         os.remove(REVIEW_PROGRESS_PATH)
 
@@ -591,31 +582,35 @@ def main():
         os.remove(chunks_path)
         print("Cleared old chunks.json")
 
-    # Final summary
     total_changes = (total_stats["text_changed"] + total_stats["speaker_changed"] +
                      total_stats["instruct_changed"] + total_stats["entries_added"] +
                      total_stats["entries_removed"] + narrator_merges)
 
-    print(f"\n{'='*60}")
-    print(f"Review complete: {len(entries)} -> {len(all_corrected)} entries")
+    print(f"\n{'=' * 60}")
+    print(f"Review {'PARTIAL' if failed_batches else 'complete'}: {len(entries)} -> {len(output)} entries")
+    print(f"  Batches reviewed: {total_batches - len(failed_batches)} of {total_batches}")
     print(f"  Text changed:    {total_stats['text_changed']}")
     print(f"  Speaker changed: {total_stats['speaker_changed']}")
     print(f"  Instruct changed:{total_stats['instruct_changed']}")
     print(f"  Entries added:   {total_stats['entries_added']}")
     print(f"  Entries removed: {total_stats['entries_removed']}")
     print(f"  Narrators merged:{narrator_merges}")
-    if total_stats["batches_failed"] > 0:
-        print(f"  Batches failed:  {total_stats['batches_failed']}")
     print(f"  Total changes:   {total_changes}")
-    print(f"{'='*60}")
-
-    if total_changes == 0:
-        print("No issues found -- script looks clean.")
-    else:
-        print(f"Fixed {total_changes} issues across {total_batches} batches.")
-
+    print(f"{'=' * 60}")
     print(f"Output saved to: {script_path}")
-    print("Task review completed successfully.")
+
+    if failed_batches:
+        print(f"\nPARTIAL REVIEW: {len(failed_batches)} of {total_batches} batches could not be reviewed "
+              f"and were kept unchanged:")
+        for batch_index, start, end in failed_batches:
+            print(f"  batch {batch_index}: input entries {start + 1}-{end}")
+        print("Run the review again (same settings) to retry only these entries. See logs/review_responses.log "
+              "for the rejected replies.")
+        sys.exit(1)
+    if total_changes == 0:
+        print("No changes were needed in the reviewed batches.")
+    else:
+        print(f"Applied {total_changes} changes across {total_batches} batches.")
 
 
 if __name__ == "__main__":
