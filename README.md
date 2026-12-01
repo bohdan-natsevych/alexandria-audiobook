@@ -8,6 +8,20 @@ English | [中文](README_CN.md)
 
 Transform any book or novel into a fully-voiced audiobook using AI-powered script annotation and text-to-speech. Features a built-in Qwen3-TTS engine with batch processing and a browser-based editor for fine-tuning every line before final export.
 
+## About This Fork
+
+This fork of [Finrandojin/alexandria-audiobook](https://github.com/Finrandojin/alexandria-audiobook) (branch `my-branch`) focuses on reading a book **verbatim**, with Russian as the main target language. Changes from upstream:
+
+- **Word-for-word script** - Every LLM reply (script and review) must reproduce its source text word for word; a rejected script chunk is retried as halves, and a cut-off reply is never accepted. Attribution tags ("сказал он") stay in the text as NARRATOR lines instead of being dropped.
+- **Book structure** - Scene breaks (`***`) and headings are found before any LLM call. They never go to the LLM, chunks never span them, a scene break adds a longer pause and a heading starts an M4B chapter.
+- **Character guide** - Before the first script chunk, the LLM builds a whole-book guide of characters and their names (`character_guide.json`), so each chunk can resolve "he", nicknames and unnamed references. Script, review and personas all read it.
+- **Safer review** - The reviewer sees the book passage and the relevant guide entries for each batch. A partial review saves what succeeded and retries only the failed ranges next time (`review_failed.json`).
+- **Russian voices** - Russian clone voices are rendered by default with the community [Qwen Russian Stress](https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf) fine-tune of Qwen3-TTS Base. Each line is read from a TTS-only copy with [RUAccent](https://pypi.org/project/ruaccent/) stress marks and restored "ё"; author stress marks and approved name stresses (`pronunciations.json`) win. [ESpeech](https://huggingface.co/ESpeech/ESpeech-TTS-1_RL-V2) and plain Qwen Base remain selectable.
+- **Persona voices** - Each persona gets several designed reference takes; Whisper picks the one whose speech matches its text. Clone voices keep a short stable `voice_traits` description that local Qwen clones add to each line's direction.
+- **Reliable rendering** - Every chunk has a permanent id, and every clip records what produced it. Lines whose text, voice or engine changed show as pending; merge and exports refuse missing or out-of-date audio unless you confirm a partial preview. A clip that hits the token limit fails instead of being cut off silently.
+- **Checkpoints** - Script, review and persona stages resume after a crash only when the input, model, prompts and settings are unchanged.
+- **Local notebook** - `alexandria_local_steps_run.ipynb` runs the whole pipeline on one Windows PC with a 12 GB NVIDIA GPU and llama.cpp (see [Option D](#option-d-local-notebook-windows-single-gpu)).
+
 ## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
 
@@ -20,11 +34,11 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 ### AI-Powered Pipeline
 - **Local & Cloud LLM Support** - Use any OpenAI-compatible API (LM Studio, Ollama, OpenAI, etc.)
 - **Automatic Script Annotation** - LLM parses text into JSON with speakers, dialogue, and TTS instruct directions
-- **LLM Script Review** - Optional second LLM pass that fixes common annotation errors: strips attribution tags from dialogue, splits misattributed narration/dialogue, merges over-split narrator entries, and validates instruct fields
+- **LLM Script Review** - Optional second LLM pass that fixes common annotation errors: moves attribution tags out of dialogue into NARRATOR entries (word for word), splits misattributed narration/dialogue, checks the speaker of every character line, merges over-split narrator entries, and validates instruct fields
 - **Persona Generation** - LLM analyzes the script to create voice descriptions for each character, then generates reference audio via VoiceDesign and assigns clone voices automatically — one click to go from script to fully-voiced cast
 - **Speaker Aliases** - Map multiple speaker names to the same voice (e.g. "YOUNG ELENA" → "ELENA") so variants share a single voice configuration
-- **Smart Chunking** - Groups consecutive lines by speaker (up to 500 chars) for natural flow
-- **Context Preservation** - Passes character roster and last 3 script entries between chunks for name and style continuity
+- **Smart Chunking** - Groups consecutive lines by speaker (up to **Max Chunk Length**, default 500 chars) for natural flow; never across scene breaks or headings
+- **Context Preservation** - Passes character roster, the last script entries, the preceding book text and the whole-book character guide between chunks for name and style continuity
 
 ### Voice Generation
 - **Built-in TTS Engine** - Qwen3-TTS runs locally with no external server required
@@ -39,7 +53,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 - **Batch Processing** - Generate dozens of chunks simultaneously with 3-6x real-time throughput
 - **Codec Compilation** - Optional `torch.compile` optimization for 3-4x faster batch decoding
 - **Non-verbal Sounds** - LLM writes natural vocalizations ("Ahh!", "Mmm...", "Haha!") with context-aware instruct directions
-- **Natural Pauses** - Configurable silence between speakers (default 500ms) and same-speaker segments (default 250ms)
+- **Natural Pauses** - Configurable silence between speakers (default 500ms), same-speaker segments (default 250ms) and scene breaks (default 1500ms)
 
 ### Web UI Editor
 - **Streamlined Interface** - 5-step core pipeline (Setup, Script, Voices, Editor, Result) plus advanced tools (Designer, Dataset, Training)
@@ -52,7 +66,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 ### Export Options
 - **Combined Audiobook** - Single MP3 with all voices and natural pauses
-- **Individual Voicelines** - Separate MP3 per line for DAW editing (Audacity, etc.)
+- **Individual Voicelines** - Separate WAV per line for DAW editing (Audacity, etc.)
 - **Audacity Export** - One-click zip with per-speaker WAV tracks, LOF project file, and labels for automatic multi-track import into Audacity
 - **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players (Audiobookshelf, Apple Books, VLC, etc.)
 
@@ -99,7 +113,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 No GPU or wrong OS? Run Alexandria on a free T4 GPU in your browser:
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Finrandojin/alexandria-audiobook/blob/main/alexandria_colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/bohdan-natsevych/alexandria-audiobook/blob/my-branch/alexandria_colab_run.ipynb)
 
 Requires a free [ngrok account](https://dashboard.ngrok.com/signup) for the web UI tunnel. See the notebook for full instructions.
 
@@ -114,6 +128,10 @@ docker compose up --build
 ```
 
 Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). The web UI is available at `http://localhost:4200`. TTS models download on first use and are cached in a Docker volume. User data (uploads, voice configs, trained LoRA adapters, audio output) persists via bind mounts to the project directory.
+
+### Option D: Local Notebook (Windows, single GPU)
+
+`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with a Qwen GGUF model for the LLM stages and the app for audio. The GPU is shared, so the notebook runs the work in stages (script and review, personas, audio), each started by its own cell. Open it in VS Code with a Python 3.10 kernel and run the steps in order. Models are kept in `alexandria_local_models/` next to the repo.
 
 ## First Launch — What to Expect
 
@@ -137,6 +155,7 @@ The TTS models are **not** included in the install. They download automatically 
 
 - **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
 - Only the variant you use gets downloaded (most users start with CustomVoice)
+- With TTS Language **Russian**, clone voices use the Qwen Russian Stress model (~4.6 GB) and RUAccent (first load ~30 s) by default
 - Downloads happen in the background — **check the Pinokio terminal** for progress
 - The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
 - After the first download, models are cached locally and load in seconds
@@ -238,9 +257,15 @@ Configure connections to your LLM and TTS engine.
 - **Length Ratio** - Maximum longest/shortest text length ratio before forcing a sub-batch split (default: 5)
 - **Speaker Change Pause** - Silence in milliseconds between different speakers during merge (default: 500)
 - **Same Speaker Pause** - Silence in milliseconds when the same speaker continues during merge (default: 250)
+- **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
+- **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Qwen Russian Stress** (default; RUAccent stress marks, follows instructions), **ESpeech** (F5-TTS with stress marks, 12 s reference limit, ignores instructions) or **Qwen3-TTS** (Base)
+- **Clone Voice Instructions (Qwen)** - What local Qwen clone voices receive besides the reference clip: line emotion + stable voice traits (default), line emotion only, or nothing. Changing it marks those lines pending, so you can render a few and compare
+- **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
+- **Max Chunk Length** - Longest chunk in characters (default: 500); longer lines are split at sentence or clause ends when the chunk list is rebuilt from the script
+- **Max New Tokens** - Qwen audio tokens per line (~12.5 per second, default: 2048). A line that reaches it fails instead of being cut off silently
 
 **Prompt Settings (Advanced):**
-- **Generation Settings** - Chunk size and max tokens for LLM responses
+- **Generation Settings** - Chunk size and max tokens for LLM responses, **Review Batch Size** (script entries per review request, default 25), **Character Guide Section** (characters of book text per guide request, default 110000; 0 turns the guide off) and **Voice Takes per Persona** (reference takes designed per speaker, default 3)
 - **LLM Sampling Parameters** - Temperature, Top P, Top K, Min P, and Presence Penalty
 - **Banned Tokens** - Comma-separated list of tokens to ban from LLM output (useful for disabling thinking mode on models like GLM4, DeepSeek-R1, etc.)
 - **Prompt Customization** - System and user prompts used for script generation. Defaults are loaded from `default_prompts.txt` and can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults (picks up edits without restarting the app)
@@ -251,12 +276,17 @@ Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
 
+Every script reply must reproduce its part of the book word for word; a reply that drops, adds or cuts off text is rejected and the part is retried as halves. Scene breaks (`***`) and headings are detected before the LLM runs and kept as their own entries.
+
 **Review Script** - After generation, click "Review Script" to run a second LLM pass that detects and fixes common annotation errors:
-1. Attribution tags left in dialogue ("said he", "she replied") are stripped
+1. Attribution tags left in dialogue ("said he", "she replied") are moved into their own NARRATOR entry, word for word
 2. Narration mixed into character entries is split out as NARRATOR
 3. Dialogue embedded in narrator entries is extracted as the correct speaker
 4. Short consecutive narrator entries covering the same scene are merged
 5. Invalid instruct fields (physical actions instead of voice directions) are corrected
+6. The speaker of every character entry is checked against the book passage and the character guide
+
+Each review batch is checked the same way as the script. If some batches fail, the reviewed script is still saved, the failed ranges are recorded in `review_failed.json`, and the next review with the same settings reviews only those.
 
 Review prompts are customizable in `review_prompts.txt` (same format as `default_prompts.txt`).
 
@@ -265,6 +295,8 @@ After script generation, voices are automatically loaded from the annotated scri
 
 **Persona Generation:**
 Click **Generate Personas** to automatically assign voices to all characters. The LLM analyzes dialogue in the script and produces a voice description and sample text for each speaker. These are fed to the VoiceDesign model to generate reference audio, which is saved and assigned as a clone voice. The result is a fully-voiced cast with no manual configuration.
+
+Several takes are designed per speaker (**Voice Takes per Persona**); each is trimmed and transcribed by Whisper, and the take whose speech best matches its text is kept. The speaker's short `voice_traits` (stable voice, no mood) become its character style. Facts come from the character guide; speakers the guide lists as another character's name are logged as "Check: ..." for you to alias, never merged automatically.
 
 - **Standard mode** — Processes all speakers at once
 - **Advanced mode** — Toggle "Advanced" to control batch size (default 40) for large casts. In advanced mode, speakers are processed in discovery batches, with the LLM receiving dialogue samples to infer voice characteristics
@@ -285,7 +317,7 @@ Aliases resolve transitively (A → B → C uses C's config) with cycle detectio
 **Clone Voice Mode:**
 - Select a designed voice or enter a custom reference audio path
 - Provide the exact transcript of the reference
-- Note: Instruct directions are ignored for cloned voices
+- Local Qwen clone voices receive each line's instruct and the character style (see **Clone Voice Instructions** in Setup); ESpeech ignores them
 
 **LoRA Voice Mode:**
 - Select a trained LoRA adapter from the Training tab
@@ -346,6 +378,12 @@ Fine-tune your audiobook before export:
 - **Play sequence** - Preview audio playback in order
 - **Merge all** - Combine chunks into final audiobook
 
+Every clip records the text, voice and engine settings that produced it. A line whose text, voice, reference clip or engine changed shows as pending again. **Merge All** and the exports refuse missing or out-of-date lines; you can confirm a partial preview instead.
+
+**Russian stress (Qwen Russian Stress engine):** the stress model reads a copy of each line with RUAccent stress marks; the script itself is not changed. To fix a wrong stress:
+- For a word that always has the same stress (usually a name), add it to `pronunciations.json` in the Alexandria folder, one entry per word form, e.g. `{"Кеннет": "Ке́ннет", "Кеннета": "Ке́ннета"}` (U+0301 after the stressed vowel, or `+` before it). Only lines containing that word become pending.
+- For a homograph that RUAccent resolved wrongly in one place (за́мок / замо́к), put U+0301 after the stressed vowel in that line in the Editor. Marks you write are kept.
+
 ### Render Modes
 
 Alexandria offers two methods for batch rendering audio:
@@ -361,7 +399,7 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 
 - **3-6x real-time throughput** - With codec compilation enabled, batches of 20-60 chunks process at 3-6x real-time speed
 - **Sub-batching** - Automatically groups similarly-sized chunks together for efficient GPU utilization
-- **Single seed** - All voices share the `Batch Seed` from config (set empty for random)
+- **Seeds** - All voices share the `Batch Seed` from config when it is set; otherwise each voice uses its own seed (empty or -1 = random)
 - **All voice types supported** - Custom, Clone, and LoRA voices are batched; Voice Design is sequential
 - **Parallel Workers** setting controls batch size (higher values use more VRAM)
 
@@ -369,7 +407,7 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 Download your completed audiobook as MP3, export as **M4B** with chapter markers for audiobook players, or click **Export to Audacity** for per-speaker WAV tracks.
 
 - **Download MP3** - Standard merged audiobook
-- **Export M4B** - AAC audiobook with chapter markers. By default, chapters are auto-detected from headings in the script (e.g. "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
+- **Export M4B** - AAC audiobook with chapter markers. By default, chapters start at the headings found in the book (e.g. "Глава 1", "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
 - **Export to Audacity** - Zip with per-speaker WAV tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
 
 > **Note:** Some Linux audiobook players (e.g. Cozy) have limited M4B support and may not detect the file. The M4B output has been tested with VLC, Haruna, and Audiobookshelf.
@@ -452,16 +490,18 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 **Individual Voicelines (for DAW editing):**
 ```
 voicelines/
-├── voiceline_0001_narrator.mp3
-├── voiceline_0002_elena.mp3
-├── voiceline_0003_marcus.mp3
+├── voiceline_<uid>_narrator.wav
+├── voiceline_<uid>_elena.wav
 └── ...
 ```
 
-Files are numbered in timeline order with speaker names for easy:
-- Import into Audacity or other DAWs
-- Placement on separate character tracks
-- Fine-tuning of timing and effects
+Each file is named after its chunk's permanent id (`uid` in `chunks.json`), so inserting or deleting lines never renames other clips. Use the Audacity export below for clips in timeline order on per-speaker tracks.
+
+**Runtime files in the Alexandria folder (gitignored):**
+- `character_guide.json` - whole-book character guide
+- `script_sources.json` - the book passage behind each script entry (used by the review)
+- `review_failed.json` - ranges a partial review could not fix
+- `pronunciations.json` - your approved Russian stresses (you create it)
 
 **Audacity Export (per-speaker tracks):**
 ```
@@ -570,8 +610,13 @@ curl -X POST http://127.0.0.1:4200/api/generate_batch_fast \
   -H "Content-Type: application/json" \
   -d '{"indices": [0, 1, 2, 3, 4]}'
 
-# Merge all chunks into final audiobook
+# Merge all chunks into final audiobook (fails while lines are missing or out of date)
 curl -X POST http://127.0.0.1:4200/api/merge
+
+# Merge a partial preview without the missing lines
+curl -X POST http://127.0.0.1:4200/api/merge \
+  -H "Content-Type: application/json" \
+  -d '{"allow_partial": true}'
 ```
 
 ### Saved Scripts
@@ -879,6 +924,11 @@ Conda's bundled ffmpeg on Windows often lacks the MP3 encoder (libmp3lame). Alex
 - Avoid background noise in reference samples
 - Try different seeds for custom voices
 
+### Wrong stress in Russian speech
+- With the Qwen Russian Stress engine, add names and other fixed-stress words to `pronunciations.json` (see [Editor Tab](#editor-tab))
+- For a homograph read wrongly in one line, put U+0301 after the stressed vowel in that line in the Editor
+- Whisper's checks cannot hear stress, so listen to the lines that matter
+
 ### Mojibake characters in output
 - The system automatically fixes common encoding issues
 - If problems persist, ensure your input text is UTF-8 encoded
@@ -889,11 +939,12 @@ LLM prompts are stored in plain-text files at the project root, split into syste
 
 - **`default_prompts.txt`** — Prompts for script generation (annotation)
 - **`review_prompts.txt`** — Prompts for script review (error correction)
+- **`persona_prompts.txt`** — Prompts for persona generation
 
 **How it works:**
 - `app/default_prompts.py` and `app/review_prompts.py` read their respective files and export the prompts
 - Prompts hot-reload from disk on every request, so edits take effect immediately without restarting the app
-- `config.json` stores user overrides for generation prompts — when its prompt fields are empty, the file defaults are used
+- `config.json` stores user overrides for generation prompts — when its prompt fields are empty, the file defaults are used. **Save Configuration** writes every prompt shown in the UI into `config.json`, so after editing a prompt file, clear those fields (or click "Reset to Defaults" and save) for the file to take effect
 - The "Reset to Defaults" button in the Web UI fetches the latest file defaults via `/api/default_prompts`
 
 **To customize prompts:**
@@ -911,8 +962,14 @@ Alexandria/
 │   ├── tts.py                 # TTS engine (local + external backends)
 │   ├── train_lora.py          # LoRA training subprocess script
 │   ├── generate_script.py     # LLM script annotation
+│   ├── script_check.py        # Word-for-word checks of LLM replies
+│   ├── book_structure.py      # Scene breaks and headings
+│   ├── character_guide.py     # Whole-book character guide
 │   ├── generate_personas.py   # LLM persona generation + VoiceDesign voice assignment
+│   ├── ref_check.py           # Reference clip trimming + Whisper check
 │   ├── review_script.py       # LLM script review (second pass)
+│   ├── espeech_tts.py         # ESpeech (F5-TTS) engine for Russian clone voices
+│   ├── ru_stress.py           # RUAccent stress copy for Qwen Russian Stress
 │   ├── utils.py               # Shared utilities (atomic JSON writes)
 │   ├── default_prompts.py     # Generation prompt loader (reads default_prompts.txt)
 │   ├── review_prompts.py      # Review prompt loader (reads review_prompts.txt)
@@ -920,6 +977,8 @@ Alexandria/
 │   ├── parse_voices.py        # Voice extraction
 │   ├── config.json            # Runtime configuration (gitignored)
 │   ├── static/index.html      # Web UI
+│   ├── test_api.py            # API tests (against a running server)
+│   ├── test_pipeline_checks.py # Unit tests (no server or models)
 │   └── requirements.txt       # Python dependencies
 ├── builtin_lora/              # Pre-trained LoRA voice presets
 ├── dataset_builder/           # Dataset builder project workspace (gitignored)
@@ -928,6 +987,9 @@ Alexandria/
 ├── lora_models/               # Trained LoRA adapters (gitignored)
 ├── default_prompts.txt        # LLM prompts for script generation
 ├── review_prompts.txt         # LLM prompts for script review
+├── persona_prompts.txt        # LLM prompts for persona generation
+├── alexandria_local_steps_run.ipynb # Local single-GPU notebook (Windows)
+├── alexandria_colab_run.ipynb # Google Colab notebook
 ├── install.js                 # Pinokio installer
 ├── start.js                   # Pinokio launcher
 ├── reset.js                   # Reset script
@@ -948,3 +1010,4 @@ MIT
 ### Third-Party Licenses
 
 - [qwen_tts](https://github.com/Qwen/Qwen3-TTS) — Apache License 2.0, Copyright Alibaba Qwen Team
+- [siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf](https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf) — Apache License 2.0 (downloaded on first use)
