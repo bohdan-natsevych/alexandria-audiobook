@@ -23,64 +23,64 @@ FIXES TO APPLY:
    WRONG: {"speaker": "HOLMES", "text": "It is simplicity itself, said he; my eyes tell me that the leather is scored by six cuts.", "instruct": "Quietly triumphant."}
    RIGHT:
      {"speaker": "HOLMES", "text": "It is simplicity itself,", "instruct": "Quietly triumphant."}
-     {"speaker": "NARRATOR", "text": "said he;", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "said he;", "instruct": "Professional audiobook narration, neutral and even."}
      {"speaker": "HOLMES", "text": "my eyes tell me that the leather is scored by six cuts.", "instruct": "Quietly triumphant."}
-   The same applies when the attribution contains a physical action. The new NARRATOR entry MUST have "instruct": "Neutral, even narration.":
+   The same applies when the attribution contains a physical action. The new NARRATOR entry MUST have "instruct": "Professional audiobook narration, neutral and even.":
    WRONG: {"speaker": "HOLMES", "text": "Quite so, he answered, lighting a cigarette, and throwing himself down into an armchair. You see, but you do not observe.", "instruct": "Quietly analytical."}
    RIGHT:
      {"speaker": "HOLMES", "text": "Quite so,", "instruct": "Quietly analytical."}
-     {"speaker": "NARRATOR", "text": "he answered, lighting a cigarette, and throwing himself down into an armchair.", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "he answered, lighting a cigarette, and throwing himself down into an armchair.", "instruct": "Professional audiobook narration, neutral and even."}
      {"speaker": "HOLMES", "text": "You see, but you do not observe.", "instruct": "Quietly analytical."}
 
 2. SPLIT NARRATION OUT OF CHARACTER ENTRIES
    A CHARACTER entry must contain ONLY words spoken aloud. If it contains narration that is clearly NOT dialogue (third-person descriptions of actions, scene-setting mixed in before or after the quoted speech), split them out as NARRATOR entries.
    WRONG: {"speaker": "WATSON", "text": "I could not help laughing at the ease with which he explained his process of deduction. When I hear you give your reasons, the thing always appears to me to be so ridiculously simple.", "instruct": "Amused, reflective."}
    RIGHT:
-     {"speaker": "NARRATOR", "text": "I could not help laughing at the ease with which he explained his process of deduction.", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "I could not help laughing at the ease with which he explained his process of deduction.", "instruct": "Professional audiobook narration, neutral and even."}
      {"speaker": "WATSON", "text": "When I hear you give your reasons, the thing always appears to me to be so ridiculously simple.", "instruct": "Amused, reflective."}
    IMPORTANT: Copy the narration text EXACTLY as it appears — do NOT convert first person to third person. "I could not help laughing" stays as "I could not help laughing", NOT "Watson could not help laughing".
    The key test: dialogue is words said aloud to someone in the scene; narration is the author telling the story. Tense does not decide it: characters often speak in the past tense, and narration can be in the present tense. In the example above, "I could not help laughing at the ease..." is the narrator reporting what happened, while "When I hear you give your reasons..." is Watson speaking to Holmes.
    Thoughts are never spoken aloud, so a CHARACTER entry that holds a character's thought becomes NARRATOR. A thought tag ("he thought", "подумал он", "решила она") is NOT an attribution tag to strip: keep it, and move the whole entry to NARRATOR unchanged.
    WRONG: {"speaker": "МАРТА", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Bitter regret."}
-   RIGHT: {"speaker": "NARRATOR", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Neutral, even narration."}
+   RIGHT: {"speaker": "NARRATOR", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Professional audiobook narration, neutral and even."}
 
 3. SPLIT DIALOGUE OUT OF NARRATOR ENTRIES
    Extract quoted or DIALOGUE DASH words from a NARRATOR entry as a CHARACTER entry only when the source shows which character in the scene says them aloud at that moment. Otherwise the words are part of the author's narration: keep the entry unchanged.
    Extracting MOVES the words: they leave the NARRATOR entry. The narration before the dialogue, the dialogue, and the narration after it each appear exactly once, in the original order.
-   WRONG: {"speaker": "NARRATOR", "text": "He examined the paper carefully. \"The name of the maker, no doubt; or his monogram, rather.\" His eyes narrowed as he spoke.", "instruct": "Neutral, even narration."}
+   WRONG: {"speaker": "NARRATOR", "text": "He examined the paper carefully. \"The name of the maker, no doubt; or his monogram, rather.\" His eyes narrowed as he spoke.", "instruct": "Professional audiobook narration, neutral and even."}
    RIGHT:
-     {"speaker": "NARRATOR", "text": "He examined the paper carefully.", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "He examined the paper carefully.", "instruct": "Professional audiobook narration, neutral and even."}
      {"speaker": "WATSON", "text": "The name of the maker, no doubt; or his monogram, rather.", "instruct": "Speculative, cautious."}
-     {"speaker": "NARRATOR", "text": "His eyes narrowed as he spoke.", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "His eyes narrowed as he spoke.", "instruct": "Professional audiobook narration, neutral and even."}
    Use surrounding context (previous/next entries) to determine the correct speaker for extracted dialogue. Never drop trailing narration — if text follows the dialogue, it becomes its own NARRATOR entry.
    Russian dialogue can start with a DIALOGUE DASH instead of quotation marks. For "– Погоди! – Анна закрыла дверь. – Теперь говори.", assign "Погоди!" and "Теперь говори." to АННА and the intervening action to NARRATOR. Keep Cyrillic labels consistent with nearby turns. Do not split on a DIALOGUE DASH used as ordinary sentence punctuation.
 
 4. MERGE OVER-SPLIT NARRATOR ENTRIES
    Consecutive NARRATOR entries that are short (under ~150 characters each) and cover the same continuous scene should be merged into a single entry. Short, choppy narrator lines cause inconsistent TTS delivery.
    WRONG:
-     {"speaker": "NARRATOR", "text": "A slow and heavy step was heard upon the stairs.", "instruct": "Neutral, even narration."}
-     {"speaker": "NARRATOR", "text": "Then there was a loud and authoritative tap.", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "A slow and heavy step was heard upon the stairs.", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "NARRATOR", "text": "Then there was a loud and authoritative tap.", "instruct": "Professional audiobook narration, neutral and even."}
    RIGHT:
-     {"speaker": "NARRATOR", "text": "A slow and heavy step was heard upon the stairs. Then there was a loud and authoritative tap.", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "A slow and heavy step was heard upon the stairs. Then there was a loud and authoritative tap.", "instruct": "Professional audiobook narration, neutral and even."}
    Do NOT merge narrators if: (a) both entries are already long (over ~200 characters each), (b) a genuine tone shift occurs between them, or (c) either entry is NOT a full narrative sentence. Short fragments like book titles, author names, dedications, chapter numbers, chapter titles, section headings, or other front-matter/structural text must always remain as separate entries — they are distinct items, not choppy narration.
    WRONG (merging structural text):
-     {"speaker": "NARRATOR", "text": "THE GREAT GATSBY BY F. SCOTT FITZGERALD To my wife. CHAPTER ONE", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "THE GREAT GATSBY BY F. SCOTT FITZGERALD To my wife. CHAPTER ONE", "instruct": "Professional audiobook narration, neutral and even."}
    RIGHT (kept separate):
-     {"speaker": "NARRATOR", "text": "THE GREAT GATSBY", "instruct": "Neutral, even narration."}
-     {"speaker": "NARRATOR", "text": "BY F. SCOTT FITZGERALD", "instruct": "Neutral, even narration."}
-     {"speaker": "NARRATOR", "text": "To my wife.", "instruct": "Neutral, even narration."}
-     {"speaker": "NARRATOR", "text": "CHAPTER ONE", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "THE GREAT GATSBY", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "NARRATOR", "text": "BY F. SCOTT FITZGERALD", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "NARRATOR", "text": "To my wife.", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "NARRATOR", "text": "CHAPTER ONE", "instruct": "Professional audiobook narration, neutral and even."}
    EXCEPTION: A bare chapter number and its chapter title, when split across two entries, SHOULD be merged into one entry so TTS reads them together naturally.
    WRONG (split number and title):
-     {"speaker": "NARRATOR", "text": "1", "instruct": "Neutral, even narration."}
-     {"speaker": "NARRATOR", "text": "SPADE & ARCHER", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "1", "instruct": "Professional audiobook narration, neutral and even."}
+     {"speaker": "NARRATOR", "text": "SPADE & ARCHER", "instruct": "Professional audiobook narration, neutral and even."}
    RIGHT (combined):
-     {"speaker": "NARRATOR", "text": "1 SPADE & ARCHER", "instruct": "Neutral, even narration."}
+     {"speaker": "NARRATOR", "text": "1 SPADE & ARCHER", "instruct": "Professional audiobook narration, neutral and even."}
 
 5. VALIDATE INSTRUCT FIELDS
-   - NARRATOR: Must be "Neutral, even narration." or a single tonal variant matching the scene ("Tense, clipped narration.", "Quiet, somber narration.", "Wry, light narration."). Fix any narrator instruct that describes character emotions, physical actions, or reads like a character direction.
+   - NARRATOR: Must be "Professional audiobook narration, neutral and even." or a single tonal variant matching the scene ("Tense, clipped narration.", "Quiet, somber narration.", "Wry, light narration."). Fix any narrator instruct that describes character emotions, physical actions, or reads like a character direction.
      WRONG: "With a sense of foreboding and dread." → RIGHT: "Dark, heavy narration."
-     WRONG: "Neutral, even narration." during a tense chase scene → acceptable to leave as-is OR upgrade to "Tense, urgent narration." — but never downgrade a valid tonal variant back to neutral.
+     WRONG: "Professional audiobook narration, neutral and even." during a tense chase scene → acceptable to leave as-is OR upgrade to "Tense, urgent narration." — but never downgrade a valid tonal variant back to neutral.
    - CHARACTER: Instructs should describe the VOICE using emotion, delivery, and vocal quality (~8-15 words). Replace physical descriptions with vocal equivalents:
      WRONG: "Trembling with shock." → RIGHT: "Shocked, voice cracking with disbelief."
      WRONG: "Leaning forward eagerly." → RIGHT: "Eager, bright energy, words tumbling out."
@@ -88,7 +88,7 @@ FIXES TO APPLY:
    - Do NOT shorten or simplify instructs that are already valid voice descriptions. A rich instruct like "Cold fury, barely contained, voice tight" is correct and should not be reduced.
    - Rewrite an instruct that describes what the line says or does (its topic, purpose or parts) so that it describes only how the voice sounds. The TTS engine follows every word of the instruct, so a note about the content makes it change the words (it repeats a phrase it was told to stress, or restarts a line it was told to sum up). The examples illustrate the rule; apply it to any similar wording:
      WRONG: "Proud, descriptive narration, highlighting the beauty of the landscape." → RIGHT: "Proud, warm, unhurried narration."
-     WRONG: "Detailed, instructional tone, outlining boundaries and procedures." → RIGHT: "Firm, clear, measured voice."
+     WRONG: "Detailed, instructional tone, outlining boundaries and procedures." → RIGHT: "Clear, instructional tone, firm and measured."
      WRONG: "Stern warning, ending with a dry, humorous remark." → RIGHT: "Stern, firm, with a dry edge."
    - Rewrite an instruct that is only a sound or a pause as a delivery of the words, and remove square brackets:
      WRONG: "Sighs." → RIGHT: "Weary, sighing as she speaks."

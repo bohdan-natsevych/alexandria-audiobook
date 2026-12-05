@@ -15,7 +15,7 @@ import re
 
 SCENE_BREAK = "scene_break"
 HEADING = "heading"
-HEADING_INSTRUCT = "Neutral, even narration."
+HEADING_INSTRUCT = "Professional audiobook narration, neutral and even."
 
 # A line made only of three or more *, #, ~, =, -, en/em dashes, bullets or
 # underscores (spaces allowed), or the asterism character.

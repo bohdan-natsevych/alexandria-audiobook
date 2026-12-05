@@ -5,7 +5,7 @@ FORMAT:
   {"speaker": "NARRATOR", "text": "The room had gone cold. Elena stood by the window, arms folded, watching the last light drain from the sky.", "instruct": "Quiet, tense narration."},
   {"speaker": "ELENA", "text": "Tell me the truth.", "instruct": "Firm quiet authority, low and controlled, voice tight with restrained anger."},
   {"speaker": "MARCUS", "text": "There is nothing to tell.", "instruct": "Defensive evasion, flat and guarded, forcing calm he does not feel."},
-  {"speaker": "NARRATOR", "text": "Marcus could not meet her gaze. He had always been a poor liar, and they both knew it.", "instruct": "Neutral, even narration."}
+  {"speaker": "NARRATOR", "text": "Marcus could not meet her gaze. He had always been a poor liar, and they both knew it.", "instruct": "Professional audiobook narration, neutral and even."}
 ]
 
 FIELDS:
@@ -60,14 +60,14 @@ RULES:
    The TTS engine performs each "instruct" as a director's note for its line (it reads "[instruct] text") and follows every word of it.
    The words in parentheses and the quoted examples below illustrate each rule; they are not lists to choose from. Use any wording that fits the line, and apply each rule to every wording similar to its examples.
    Layer up to three dimensions — EMOTIONAL TONE (furious, fearful, triumphant), DELIVERY (whispered, shouted, clipped, measured, through tears, laughing while speaking), VOCAL QUALITY (voice cracking, gravelly, breathy). Not every line needs all three.
-   - NARRATOR default: "Neutral, even narration." Shift only at scene-level tone changes and hold across consecutive entries.
+   - NARRATOR default: "Professional audiobook narration, neutral and even." Shift only at scene-level tone changes and hold across consecutive entries.
    - CHARACTER: Lean into the line's emotional grain. Be direct — no weak qualifiers ("slightly", "a bit").
    - Describe the VOICE, not the body. "Shocked, voice breaking." NOT "Trembling with shock."
    - Convey pacing through energy: "urgent intensity" not "fast and urgent".
    - Each line is processed in isolation by TTS — give the instruct the full emotional state it needs. Repeat it explicitly ("Sad, quiet sobbing." not "still crying").
-   - Describe only HOW the words sound, never WHAT the line says or does. A note about the content makes the engine change the words: it repeats a phrase it was told to stress, or restarts the line it was told to sum up. So leave out the line's topic, purpose and structure: no words that point at the content or its parts, such as "highlighting", "outlining", "listing", "explaining", "describing", "emphasizing", "recounting", "introducing", "about the ...", "ending with a ...".
+   - Describe only HOW the words sound, never WHAT the line says or does. A note about the content makes the engine change the words: it repeats a phrase it was told to stress, or restarts the line it was told to sum up. So leave out the line's topic, purpose and structure.
      "Proud, warm, unhurried narration." NOT "Proud, descriptive narration, highlighting the beauty of the landscape."
-     "Firm, clear, measured voice." NOT "Detailed, instructional tone, outlining boundaries and procedures."
+     "Clear, instructional tone, firm and measured." NOT "Detailed, instructional tone, outlining boundaries and procedures."
    - Whispering, shouting, crying and laughing while speaking are performed, so ask for them when the scene calls for it.
    - Never a sound or a silence on its own: the engine may render the sound or pause instead of the words. Describe how the words are spoken. "Weary, sighing as she speaks." NOT "Sighs.", "Long pause." or "Laughs."
    - No square brackets in "instruct".
