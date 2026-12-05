@@ -5,11 +5,15 @@ bookkeeping and export blocking.
 Run from app/: python -m unittest test_pipeline_checks
 """
 import contextlib
+import http.server
 import io
 import json
 import os
 import shutil
+import socket
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -19,6 +23,7 @@ import soundfile as sf
 
 import character_guide
 import clip_check
+import drama3_tts
 import generate_personas
 import generate_script
 import project
@@ -287,6 +292,106 @@ class EpubTextTests(unittest.TestCase):
         extractor = app_module._HTMLTextExtractor()
         extractor.feed("<html><head><title>Unknown</title></head><body><p>Глава.</p><p>Текст.</p></body></html>")
         self.assertEqual(extractor.get_text().split(), ["Глава.", "Текст."])
+
+
+class _FakeDrama3Server:
+    """Local HTTP server that answers /v1/audio/speech like audio.cpp and counts concurrent requests."""
+
+    def __init__(self):
+        self.bodies, self.active, self.max_active = [], 0, 0
+        self.status, self.reply = 200, None
+        self._lock = threading.Lock()
+        buf = io.BytesIO()
+        sf.write(buf, np.zeros(2400, dtype=np.float32), 24000, format="WAV")
+        self.wav = buf.getvalue()
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                with fake._lock:
+                    fake.bodies.append(body)
+                    fake.active += 1
+                    fake.max_active = max(fake.max_active, fake.active)
+                time.sleep(0.2)
+                with fake._lock:
+                    fake.active -= 1
+                data = fake.wav if fake.reply is None else fake.reply
+                self.send_response(fake.status)
+                self.send_header("Content-Type", "audio/wav" if fake.status == 200 else "text/plain")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class Drama3ClientTests(unittest.TestCase):
+    def setUp(self):
+        self.server = _FakeDrama3Server()
+        self.addCleanup(self.server.close)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.ref = os.path.join(self.dir, "ангав.wav")
+        sf.write(self.ref, np.zeros(2400, dtype=np.float32), 24000)
+        self.client = drama3_tts.Drama3Client(self.server.url)
+
+    def _out(self, name="out.wav"):
+        return os.path.join(self.dir, name)
+
+    def test_compose_input_puts_the_direction_in_brackets(self):
+        self.assertEqual(drama3_tts.compose_input("Что?", "Brief, inquiring tone."), "[brief, inquiring tone] Что?")
+
+    def test_compose_input_without_direction_is_the_text(self):
+        self.assertEqual(drama3_tts.compose_input("Что?", "  "), "Что?")
+
+    def test_compose_input_strips_brackets_and_adds_traits(self):
+        self.assertEqual(drama3_tts.compose_input("Да.", "Sad [quiet].", "Male, low."), "[sad quiet; male, low] Да.")
+
+    def test_request_carries_text_reference_and_seed(self):
+        out = self._out()
+        self.client.synthesize("[sad] Да.", self.ref, "Текст.", 7, out)
+        self.assertEqual(self.server.bodies[-1], {"model": "drama-3", "input": "[sad] Да.", "voice_ref": self.ref,
+                                                  "reference_text": "Текст.", "seed": 7})
+        self.assertGreater(sf.info(out).frames, 0)
+
+    def test_server_error_is_reported(self):
+        self.server.status, self.server.reply = 500, b"boom"
+        with self.assertRaisesRegex(drama3_tts.Drama3Error, "HTTP 500.*boom"):
+            self.client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+
+    def test_unreachable_server_says_how_to_start_it(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        client = drama3_tts.Drama3Client(f"http://127.0.0.1:{port}")
+        with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*Step 11"):
+            client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+
+    def test_requests_are_sent_one_at_a_time(self):
+        clients = [self.client, drama3_tts.Drama3Client(self.server.url)]
+        threads = [threading.Thread(target=clients[i % 2].synthesize,
+                                    args=("Да.", self.ref, "Текст.", i, self._out(f"o{i}.wav")))
+                   for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.server.bodies), 3)
+        self.assertEqual(self.server.max_active, 1)
+
+    def test_resolve_seed(self):
+        self.assertEqual(drama3_tts.resolve_seed(5), 5)
+        self.assertTrue(0 <= drama3_tts.resolve_seed(-1) < 2 ** 31)
 
 
 class TTSSettingsTests(unittest.TestCase):
