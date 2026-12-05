@@ -336,11 +336,14 @@ class _FakeDrama3Server:
                 with fake._lock:
                     fake.active -= 1
                 data = fake.wav if fake.reply is None else fake.reply
-                self.send_response(fake.status)
-                self.send_header("Content-Type", "audio/wav" if fake.status == 200 else "text/plain")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(fake.status)
+                    self.send_header("Content-Type", "audio/wav" if fake.status == 200 else "text/plain")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except ConnectionError:
+                    pass   # the client gave up (timeout test)
 
             def log_message(self, *args):
                 pass
@@ -394,6 +397,11 @@ class Drama3ClientTests(unittest.TestCase):
             port = s.getsockname()[1]
         client = drama3_tts.Drama3Client(f"http://127.0.0.1:{port}")
         with self.assertRaisesRegex(drama3_tts.Drama3Error, "not reachable.*Step 11"):
+            client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+
+    def test_slow_server_is_a_drama3_error(self):
+        client = drama3_tts.Drama3Client(self.server.url, timeout=0.05)   # the fake answers after 0.2 s
+        with self.assertRaisesRegex(drama3_tts.Drama3Error, "did not answer"):
             client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
 
     def test_requests_are_sent_one_at_a_time(self):
@@ -454,6 +462,8 @@ class TTSSettingsTests(unittest.TestCase):
             def synthesize(self, tts_input, ref_audio_path, ref_text, seed, output_path):
                 if fail_on is not None and tts_input.endswith(fail_on):
                     raise drama3_tts.Drama3Error("Drama 3 server returned HTTP 500: boom")
+                if tts_input.endswith("Сбой."):
+                    raise OSError("disk full")
                 self.calls.append((tts_input, ref_audio_path, ref_text, seed))
                 sf.write(output_path, np.zeros(2400, dtype=np.float32), 24000)
 
@@ -483,6 +493,14 @@ class TTSSettingsTests(unittest.TestCase):
         self.assertEqual([i for i, _ in result["failed"]], [1])
         self.assertTrue(os.path.exists(os.path.join(out, "temp_batch_2.wav")))
         self.assertEqual([seed for *_, seed in fake.calls], [3, 3])   # the voice's own seed
+
+    def test_drama3_batch_reports_a_line_that_fails_unexpectedly(self):
+        engine, fake, voices, ref, out = self._drama3_engine()
+        chunks = [{"index": i, "speaker": "A", "text": t, "instruct": ""} for i, t in enumerate(["Раз.", "Сбой.", "Три."])]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
+        self.assertEqual(result["completed"], [0, 2])
+        self.assertEqual([i for i, _ in result["failed"]], [1])
 
     def test_drama3_reference_limit(self):
         self.assertEqual(self._engine(russian_clone_engine="drama3").max_clone_ref_seconds(), 30.0)

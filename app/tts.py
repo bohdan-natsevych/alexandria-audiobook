@@ -901,7 +901,8 @@ class TTSEngine:
             audio_seconds = sf.info(output_path).duration
             print(f"TTS [Drama 3] '{speaker}' seed={seed}: {audio_seconds:.1f}s audio in {gen_time:.1f}s")
             return True
-        except (drama3_tts.Drama3Error, ValueError, FileNotFoundError) as e:
+        except Exception as e:
+            # A line that cannot be rendered fails alone; the batch goes on.
             print(f"Error generating Drama 3 clone for '{speaker}': {e}")
             return False
 

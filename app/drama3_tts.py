@@ -64,9 +64,13 @@ class Drama3Client:
             except urllib.error.HTTPError as e:
                 detail = e.read().decode("utf-8", errors="replace")
                 raise Drama3Error(f"Drama 3 server returned HTTP {e.code}: {detail[:300]}") from e
-            except (urllib.error.URLError, ConnectionError) as e:
+            except (urllib.error.URLError, ConnectionRefusedError) as e:
                 raise Drama3Error(
                     f"Drama 3 server is not reachable at {self.url}: start it (notebook Step 11)") from e
+            except TimeoutError as e:
+                raise Drama3Error(f"Drama 3 server did not answer within {self.timeout} s ({self.url})") from e
+            except OSError as e:
+                raise Drama3Error(f"Drama 3 request to {self.url} failed: {e}") from e
         if not audio.startswith(b"RIFF"):
             raise Drama3Error(f"Drama 3 server did not return WAV audio: {audio[:200]!r}")
         with open(output_path, "wb") as f:

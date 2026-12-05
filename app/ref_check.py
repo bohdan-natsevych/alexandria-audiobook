@@ -152,7 +152,7 @@ def _normalize(text, language=None):
     text = spell_numbers(text, language) if language else str(text or "")
     text = text.lower().replace("\u0451", "\u0435").replace("+", "").replace("\u0301", "")
     # CLAUDE CODE: An apostrophe inside a word (a stress mark in invented names,
-    # "\u0412\u0438\u043d\u0434\u0435'\u043a\u0430\u043d\u043d\u0430") joins it; Whisper writes such a word as one.
+    # "Винде'канна") joins it; Whisper writes such a word as one.
     text = re.sub(r"(?<=\w)['\u2019\u02bc](?=\w)", "", text)
     text = re.sub(r"[^\w\s]", " ", text)
     return " ".join(text.split())
