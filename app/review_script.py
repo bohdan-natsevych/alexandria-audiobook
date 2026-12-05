@@ -385,7 +385,7 @@ def main():
     llm_config = config.get("llm", {})
     base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "qwen4-35b-a3b")
+    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
 
     # Load custom review prompts or use defaults from review_prompts.txt
     prompts_config = config.get("prompts", {})
