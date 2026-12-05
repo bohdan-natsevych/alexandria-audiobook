@@ -585,6 +585,12 @@ class ClipCheckTests(unittest.TestCase):
         self.assertTrue(clip_check.ending_heard("Это около трёх миль от Терандиха.", "это около трех миль от Тирандиха"))
         self.assertTrue(clip_check.ending_heard("Хорошо́, э́то Тринадцатый полк.", "Хорошо, это Тринадцатый полк. Спасибо."))
 
+    def test_apostrophe_inside_a_word_does_not_split_it(self):
+        # Real render of chunk 13 of example1.txt: an invented name written with a stress apostrophe.
+        self.assertTrue(clip_check.ending_heard(
+            "охранять дорогу от атаки… ну скажем, Винде'канна.",
+            "охранять дорогу от атаки, ну скажем, виндеканно.", "russian"))
+
     def test_short_lines_are_not_checked(self):
         self.assertFalse(clip_check.needs_check("Да, господин."))
         self.assertTrue(clip_check.needs_check("Да, господин лейтенант."))
