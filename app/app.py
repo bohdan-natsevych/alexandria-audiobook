@@ -248,12 +248,16 @@ class TTSConfig(BaseModel):
     url: str = "http://127.0.0.1:7860"  # external mode only
     device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
     language: str = "Russian"  # TTS language passed to Qwen3-TTS
-    # CLAUDE CODE: Engine for clone voices when language is Russian. "espeech": F5-TTS +
+    # CLAUDE CODE: Engine for clone voices when language is Russian. "drama3": Fish Audio Drama 3
+    # on the audio.cpp server at drama3_url (drama3_tts.py), reading plain text and performing each
+    # line's instruct as a "[direction]"; the server renders one line at a time. "espeech": F5-TTS +
     # RUAccent stress marks, 12 s reference limit, ignores instruct. "qwen_stress": the Qwen
     # Russian Stress fine-tune of Qwen3-TTS Base, reading a RUAccent-stressed copy of each line
     # (ru_stress.py). "qwen": Qwen3-TTS Base. Both Qwen options follow each line's instruct.
     # Other languages always use Qwen Base.
-    russian_clone_engine: Literal["espeech", "qwen_stress", "qwen"] = "qwen_stress"
+    russian_clone_engine: Literal["drama3", "espeech", "qwen_stress", "qwen"] = "drama3"
+    drama3_url: str = "http://127.0.0.1:8035"
+    drama3_model: str = "drama-3"
     parallel_workers: int = 16  # concurrent TTS workers
     batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
@@ -261,9 +265,9 @@ class TTSConfig(BaseModel):
     sub_batch_min_size: int = 4  # minimum chunks per sub-batch before allowing a split
     sub_batch_ratio: float = 5.0  # max longest/shortest length ratio before splitting
     sub_batch_max_items: int = 12  # hard cap on sequences per sub-batch (0 = auto from VRAM estimate; 12 fits a 12 GB GPU)
-    # CLAUDE CODE: How local Qwen clone voices use instructs: the line's instruct plus the voice's stable traits,
-    # the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
-    clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_and_traits"
+    # CLAUDE CODE: How local Qwen and Drama 3 clone voices use instructs: the line's instruct plus the voice's
+    # stable traits, the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
+    clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_only"
     max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
     max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
     # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
@@ -555,7 +559,8 @@ async def get_config():
             "url": "http://127.0.0.1:7860",
             "device": "auto",
             "language": "Russian",
-            "russian_clone_engine": "qwen_stress",
+            "russian_clone_engine": "drama3",
+            "drama3_url": "http://127.0.0.1:8035",
             "parallel_workers": 16,
             "compile_codec": False,
             "sub_batch_enabled": True,
@@ -564,7 +569,7 @@ async def get_config():
             "sub_batch_max_items": 12,
             "batch_group_by_type": True,
             "pause_scene_break_ms": 1500,
-            "clone_instruct_mode": "line_and_traits",
+            "clone_instruct_mode": "line_only",
             "max_chunk_chars": 500,
             "max_new_tokens": 2048,
             "check_clips": True,
@@ -1584,15 +1589,16 @@ async def voice_design_preview(request: VoiceDesignPreviewRequest):
         # Return relative URL for the static mount
         filename = os.path.basename(wav_path)
         result = {"status": "ok", "audio_url": f"/designed_voices/previews/{filename}"}
-        # CLAUDE CODE: A saved preview becomes the clone reference, and ESpeech
-        # refuses references over its limit, so the UI warns before saving.
+        # CLAUDE CODE: A saved preview becomes the clone reference, and the
+        # Russian clone engine (ESpeech, Drama 3) has a reference length limit,
+        # so the UI warns before saving.
         from utils import audio_duration_seconds
         result["duration"] = round(audio_duration_seconds(wav_path), 2)
         max_seconds = engine.max_clone_ref_seconds()
         if max_seconds is not None and result["duration"] > max_seconds:
             result["warning"] = (
-                f"The preview is {result['duration']:.1f}s. Russian clone voices (ESpeech) only accept "
-                f"references up to {max_seconds:.0f}s. Use a shorter sample text before saving."
+                f"The preview is {result['duration']:.1f}s. Russian clone voices "
+                f"({engine.clone_engine_label()}) only accept references up to {max_seconds:.0f}s. Use a shorter sample text before saving."
             )
         return result
     except Exception as e:

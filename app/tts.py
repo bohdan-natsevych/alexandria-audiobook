@@ -44,6 +44,10 @@ def clone_engine_name(tts_config):
     return "qwen_stress" if language == "russian" and choice == "qwen_stress" else "qwen"
 
 
+CLONE_ENGINE_LABELS = {"drama3": "Drama 3", "espeech": "ESpeech", "qwen_stress": "Qwen Russian Stress",
+                       "qwen": "Qwen", "external": "external server"}
+
+
 # CLAUDE CODE: Qwen3-TTS 12Hz models emit about 12.5 codec tokens per second
 # of audio, so a clip at least this close to max_new_tokens / 12.5 seconds
 # ran into the token ceiling and is cut off.
@@ -143,6 +147,10 @@ class TTSEngine:
     def _clone_engine(self):
         return clone_engine_name({"language": self._language, "mode": self._mode,
                                   "russian_clone_engine": self._russian_clone_engine})
+
+    def clone_engine_label(self):
+        """Display name of the engine that renders clone voices."""
+        return CLONE_ENGINE_LABELS.get(self._clone_engine(), self._clone_engine())
 
     def _prefer_espeech_clone(self):
         """Russian clone voices use local ESpeech unless the config selects Qwen."""
