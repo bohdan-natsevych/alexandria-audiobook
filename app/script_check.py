@@ -82,6 +82,33 @@ def coverage_problems(source_text, entries):
     return problems
 
 
+MAX_FEEDBACK_PROBLEMS = 10
+
+
+def attempt_messages(system_prompt, user_prompt, rejected_reply=None, problems=None):
+    """Chat messages for one LLM attempt.
+
+    After a rejected reply the model also gets that reply and the reasons it
+    was rejected; resending the same prompt makes it repeat the same mistake.
+    Only the last rejected reply is included, so the prompt does not grow
+    with every attempt.
+    """
+    messages = [{"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}]
+    if rejected_reply and problems:
+        listed = "\n".join(f"- {p}" for p in problems[:MAX_FEEDBACK_PROBLEMS])
+        messages += [
+            {"role": "assistant", "content": rejected_reply},
+            {"role": "user", "content":
+                "Your reply was rejected by the automatic check that compares it word for word with the source:\n"
+                f"{listed}\n"
+                "Fix these problems and return the complete JSON array again (all entries, not only the fixed "
+                "ones). Every word of the source must appear exactly once, in its original order, and nothing "
+                "may be added."},
+        ]
+    return messages
+
+
 def word_spans(text):
     """(start, end) character offsets in `text` of each word returned by words(text)."""
     text = str(text or "")

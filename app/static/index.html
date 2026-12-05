@@ -110,7 +110,7 @@
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Model Name</label>
-                            <input type="text" class="form-control" id="llm-model" value="qwen3.6-35b-a3b" placeholder="local-model">
+                            <input type="text" class="form-control" id="llm-model" value="qwen4-35b-a3b" placeholder="local-model">
                         </div>
 
                         <h5 class="mb-3 mt-4">TTS Settings (Voice Generation)</h5>
@@ -232,6 +232,19 @@
                                 <label class="form-label">Max New Tokens</label>
                                 <input type="number" class="form-control" id="max-new-tokens" value="2048" min="256" max="8192" step="256">
                                 <div class="form-text">Qwen audio tokens per line (~12.5 per second). A line that reaches it fails instead of being cut off silently.</div>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label">Check Clip Endings</label>
+                                <div class="form-check mt-1">
+                                    <input class="form-check-input" type="checkbox" id="check-clips" checked>
+                                    <label class="form-check-label" for="check-clips">Whisper check</label>
+                                </div>
+                                <div class="form-text">Speech recognition (CPU) checks that each rendered line is spoken to its end.</div>
+                            </div>
+                            <div class="col-md-2">
+                                <label class="form-label">Check Retry Passes</label>
+                                <input type="number" class="form-control" id="check-retry-passes" value="3" min="0" max="10" step="1">
+                                <div class="form-text">Times lines that end early are re-rendered after the others; the last time in two halves.</div>
                             </div>
                         </div>
                         <div class="row mb-3">
@@ -951,6 +964,8 @@
                             <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-outline-success btn-sm w-100" id="btn-regen-all" onclick="startRender(true)"><i class="fas fa-redo me-1"></i>Regenerate All</button></td>
                             <td class="text-center align-top"><button class="btn btn-danger btn-sm w-100" id="btn-cancel-render" onclick="cancelRender()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button></td>
                             <td class="align-middle text-muted px-1">|</td>
+                            <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-outline-info btn-sm w-100" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button></td>
+                            <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-warning btn-sm w-100" id="btn-merge"><i class="fas fa-file-audio me-1"></i>Merge All</button></td>
                         </tr>
                         <tr>
@@ -960,6 +975,8 @@
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Re-render everything from scratch</td>
                             <td></td>
+                            <td></td>
+                            <td class="text-center text-muted" style="font-size:0.7rem;">Find rendered lines that end early</td>
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Combine all chunks into final audiobook</td>
                         </tr>
@@ -1091,6 +1108,52 @@
             </div>
         </div>
     </div>
+
+    <!-- CLAUDE CODE: Clip review: the line next to what the clip check heard at the clip's end -->
+    <div class="modal fade" id="clipReviewModal" tabindex="-1">
+        <div class="modal-dialog modal-lg modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header py-2">
+                    <h6 class="modal-title" id="clipReviewTitle">Review clip</h6>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div id="clipReviewPlayer" class="mb-3"></div>
+                    <div class="small text-muted mb-2">
+                        <span class="review-word review-same">same</span>
+                        <span class="review-word review-similar">similar</span>
+                        <span class="review-word review-missing">not heard</span>
+                        <span class="review-word review-extra">heard, not in the line</span>
+                        <span class="review-word review-before">before the checked part</span>
+                    </div>
+                    <div class="row g-3">
+                        <div class="col-md-6">
+                            <div class="fw-semibold small mb-1">Line text</div>
+                            <div class="border rounded p-2 review-text" id="clipReviewLine"></div>
+                        </div>
+                        <div class="col-md-6">
+                            <div class="fw-semibold small mb-1">Heard at the end of the clip</div>
+                            <div class="border rounded p-2 review-text" id="clipReviewHeard"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer py-2">
+                    <span class="me-auto small text-muted" id="clipReviewNote"></span>
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+                    <button type="button" class="btn btn-success btn-sm" id="clipReviewAccept" title="The line is complete; keep this clip">Accept clip</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <style>
+        .review-text { line-height: 1.9; }
+        .review-word { padding: 1px 3px; border-radius: 3px; }
+        .review-same { background: #d1e7dd; color: #0f5132; }
+        .review-similar { background: #fff3cd; color: #664d03; }
+        .review-missing { background: #f8d7da; color: #842029; font-weight: 600; }
+        .review-extra { background: #f8d7da; color: #842029; text-decoration: line-through; }
+        .review-before { color: #6c757d; }
+    </style>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script>
@@ -1247,6 +1310,10 @@
                 }
                 if (config.tts.max_new_tokens != null) {
                     document.getElementById('max-new-tokens').value = config.tts.max_new_tokens;
+                }
+                document.getElementById('check-clips').checked = config.tts.check_clips !== false;
+                if (config.tts.check_retry_passes != null) {
+                    document.getElementById('check-retry-passes').value = config.tts.check_retry_passes;
                 }
                 document.getElementById('parallel-workers').value = config.tts.parallel_workers || 16;
                 if (config.tts.batch_seed != null) {
@@ -1457,6 +1524,8 @@
                     clone_instruct_mode: document.getElementById('clone-instruct-mode').value,
                     max_chunk_chars: Math.min(2000, Math.max(50, parseInt(document.getElementById('max-chunk-chars').value) || 500)),
                     max_new_tokens: Math.min(8192, Math.max(256, parseInt(document.getElementById('max-new-tokens').value) || 2048)),
+                    check_clips: document.getElementById('check-clips').checked,
+                    check_retry_passes: (() => { const v = parseInt(document.getElementById('check-retry-passes').value); return isNaN(v) ? 3 : Math.min(10, Math.max(0, v)); })(),
                     pause_between_speakers_ms: parseInt(document.getElementById('pause-between-speakers').value) || 500,
                     pause_same_speaker_ms: parseInt(document.getElementById('pause-same-speaker').value) || 250,
                     pause_scene_break_ms: (() => { const v = parseInt(document.getElementById('pause-scene-break').value); return isNaN(v) ? 1500 : Math.max(0, v); })()
@@ -1960,24 +2029,94 @@
             return false;
         }
 
-        // Update only changed rows instead of full redraw
-        function updateChunkRow(chunk) {
+        // CLAUDE CODE: Status badge, plus the clip check result: a line whose clip ends
+        // early gets a Review button that compares the line with what Whisper heard.
+        function statusCellHtml(chunk) {
+            const statusColor = chunk.status === 'done' ? 'success' :
+                              chunk.status === 'generating' ? 'warning' :
+                              chunk.status === 'checking' ? 'info' :
+                              chunk.status === 'error' ? 'danger' : 'secondary';
+            let html = `<span class="badge bg-${statusColor}">${escapeHtml(chunk.status)}</span>`;
+            const check = chunk.check || {};
+            const reviewBtn = `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="reviewClip(${chunk.id})" title="Compare the line with what was heard">Review</button>`;
+            if (chunk.status === 'error' && check.ok === false) {
+                html += `<div class="small text-danger mt-1">ends early</div>` + reviewBtn;
+            } else if (chunk.status === 'done' && check.accepted) {
+                html += `<div class="small text-muted mt-1">accepted</div>` + reviewBtn;
+            }
+            return html;
+        }
+
+        function reviewWordsHtml(words) {
+            return words.map(([word, state]) =>
+                state ? `<span class="review-word review-${state}">${escapeHtml(word)}</span>` : escapeHtml(word)
+            ).join(' ');
+        }
+
+        window.reviewClip = async (id) => {
+            let review;
+            try {
+                review = await API.get(`/api/chunks/${id}/check_review`);
+            } catch (e) {
+                showToast('Review failed: ' + e.message, 'error');
+                return;
+            }
+            document.getElementById('clipReviewTitle').textContent = `Review clip: line #${id} (${review.speaker || ''})`;
+            document.getElementById('clipReviewPlayer').innerHTML = review.audio_path ?
+                chunkAudioHtml(review).replace('chunk-audio', 'review-audio').replace('width: 200px', 'width: 100%') : '';
+            document.getElementById('clipReviewLine').innerHTML = reviewWordsHtml(review.line);
+            document.getElementById('clipReviewHeard').innerHTML = reviewWordsHtml(review.heard) || '<span class="text-muted">(nothing)</span>';
+            document.getElementById('clipReviewNote').textContent = review.accepted ? 'This clip was accepted.' : '';
+            const modalEl = document.getElementById('clipReviewModal');
+            const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+            const acceptBtn = document.getElementById('clipReviewAccept');
+            acceptBtn.classList.toggle('d-none', !review.can_accept);
+            acceptBtn.onclick = async () => {
+                modal.hide();
+                await acceptClip(id);
+            };
+            modalEl.addEventListener('hidden.bs.modal', () => {
+                const audio = modalEl.querySelector('audio');
+                if (audio) audio.pause();
+            }, { once: true });
+            modal.show();
+        };
+
+        function chunkPollNeeded(chunks) {
+            return chunks.some(c => c.status === 'generating' || c.status === 'checking');
+        }
+
+        window.acceptClip = async (id) => {
+            try {
+                await API.post(`/api/chunks/${id}/accept`, {});
+                await loadChunks(false);
+            } catch (e) {
+                showToast('Accept failed: ' + e.message, 'error');
+            }
+        };
+
+        // CLAUDE CODE: Players load their clip only when played (the Editor holds a player per
+        // line, and preloading all of them queued a refreshed player behind hundreds of MB of
+        // clips). clip_version changes only when the clip is re-rendered, so the browser cache
+        // serves an unchanged clip.
+        function chunkAudioHtml(chunk) {
+            const src = `/${chunk.audio_path}?v=${encodeURIComponent(chunk.clip_version || '')}`;
+            return `<audio class="chunk-audio" data-id="${chunk.id}" controls preload="none" src="${src}" style="width: 200px; height: 30px;" onplay="stopOthers(${chunk.id})"></audio>`;
+        }
+
+        // Update only changed rows instead of full redraw; prev is the row's last known chunk
+        function updateChunkRow(chunk, prev) {
             const tr = document.querySelector(`tr[data-id="${chunk.id}"]`);
             if (!tr) return false;
 
-            const statusColor = chunk.status === 'done' ? 'success' :
-                              chunk.status === 'generating' ? 'warning' :
-                              chunk.status === 'error' ? 'danger' : 'secondary';
-
-            // Update status badge
-            const badge = tr.querySelector('.badge');
-            if (badge) {
-                badge.className = `badge bg-${statusColor}`;
-                badge.innerText = chunk.status;
+            // Update status badge and clip check result
+            const statusCell = tr.querySelector('.chunk-status');
+            if (statusCell) {
+                statusCell.innerHTML = statusCellHtml(chunk);
             }
 
             // Update action area (button/progress)
-            const actionContainer = tr.querySelector('.d-flex');
+            const actionContainer = tr.querySelector('.chunk-actions');
             if (actionContainer) {
                 const existingBtn = actionContainer.querySelector('button');
                 const existingProgress = actionContainer.querySelector('.progress');
@@ -2001,22 +2140,12 @@
                     }
                 }
 
-                // Update audio player when status is done - always refresh src to bust cache
-                if (chunk.status === 'done' && chunk.audio_path) {
-                    const existingAudio = actionContainer.querySelector('audio');
-                    const existingNoAudio = actionContainer.querySelector('.text-muted');
-                    const newSrc = `/${chunk.audio_path}?t=${Date.now()}`;
-
-                    if (existingNoAudio) {
-                        // No audio element yet, create one
-                        const audioHtml = `<audio class="chunk-audio" data-id="${chunk.id}" controls src="${newSrc}" style="width: 200px; height: 30px;" onplay="stopOthers(${chunk.id})"></audio>`;
-                        existingNoAudio.outerHTML = audioHtml;
-                    } else if (existingAudio) {
-                        // Audio exists - just update the src with new cache-busting timestamp
-                        // This forces browser to fetch the regenerated file
-                        existingAudio.src = newSrc;
-                        existingAudio.load(); // Force reload
-                    }
+                // Replace the player only for a new clip; a status change alone (e.g. Accept) keeps it
+                const clipChanged = !prev || prev.audio_path !== chunk.audio_path
+                                    || prev.clip_version !== chunk.clip_version;
+                if (chunk.audio_path && clipChanged) {
+                    const existing = actionContainer.querySelector('audio, .chunk-no-audio');
+                    if (existing) existing.outerHTML = chunkAudioHtml(chunk);
                 }
             }
             return true;
@@ -2061,11 +2190,12 @@
                 // Skip redraw if playing audio (unless forced)
                 if (!forceFullRedraw && (isPlayingSequence || isAudioPlaying())) {
                     // Only update status badges and progress indicators
-                    chunks.forEach(chunk => updateChunkRow(chunk));
+                    const prevByUid = new Map(cachedChunks.map(c => [c.uid, c]));
+                    chunks.forEach(chunk => updateChunkRow(chunk, prevByUid.get(chunk.uid)));
                     cachedChunks = chunks;
 
-                    // Continue polling if generating
-                    if (chunks.some(c => c.status === 'generating')) {
+                    // Continue polling if generating or checking
+                    if (chunkPollNeeded(chunks)) {
                         scheduleChunkPoll();
                     }
                     return;
@@ -2080,20 +2210,17 @@
                     // Incremental update - only update changed rows
                     chunks.forEach((chunk, i) => {
                         const cached = cachedChunks[i];
-                        if (!cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path) {
-                            updateChunkRow(chunk);
+                        if (!cached || cached.status !== chunk.status || cached.audio_path !== chunk.audio_path
+                                || cached.clip_version !== chunk.clip_version
+                                || JSON.stringify(cached.check || null) !== JSON.stringify(chunk.check || null)) {
+                            updateChunkRow(chunk, cached);
                         }
                     });
                 } else {
                     // Full redraw needed
                     tbody.innerHTML = chunks.map(chunk => {
-                        const statusColor = chunk.status === 'done' ? 'success' :
-                                          chunk.status === 'generating' ? 'warning' :
-                                          chunk.status === 'error' ? 'danger' : 'secondary';
-
-                        const audioPlayer = chunk.audio_path ?
-                            `<audio class="chunk-audio" data-id="${chunk.id}" controls src="/${chunk.audio_path}?t=${Date.now()}" style="width: 200px; height: 30px;" onplay="stopOthers(${chunk.id})"></audio>` :
-                            '<span class="text-muted small">No audio</span>';
+                        const audioPlayer = chunk.audio_path ? chunkAudioHtml(chunk) :
+                            '<span class="chunk-no-audio text-muted small">No audio</span>';
 
                         const actionArea = chunk.status === 'generating' ?
                             `<div class="progress" style="width: 100px; height: 20px;">
@@ -2115,9 +2242,9 @@
                                         <input type="number" class="form-control form-control-sm chunk-pause-after" style="width:80px;" value="${chunk.pause_after ?? ''}" placeholder="default" min="0" step="50" onchange="updateChunk(${chunk.id}, 'pause_after', this.value === '' ? null : parseInt(this.value))">
                                     </div>
                                 </td>
-                                <td><span class="badge bg-${statusColor}">${escapeHtml(chunk.status)}</span></td>
+                                <td class="chunk-status">${statusCellHtml(chunk)}</td>
                                 <td>
-                                    <div class="d-flex align-items-center gap-2">
+                                    <div class="chunk-actions d-flex align-items-center gap-2">
                                         ${actionArea}
                                         ${audioPlayer}
                                     </div>
@@ -2129,8 +2256,8 @@
 
                 cachedChunks = chunks;
 
-                // If any chunk is generating, poll (without full redraw)
-                if (chunks.some(c => c.status === 'generating')) {
+                // If any chunk is generating or being checked, poll (without full redraw)
+                if (chunkPollNeeded(chunks)) {
                     scheduleChunkPoll();
                 }
 
@@ -2449,6 +2576,34 @@
             }
         };
 
+        // CLAUDE CODE: Check rendered clips that were never checked; lines that end
+        // early turn "error", and Render Pending re-renders them.
+        window.checkClips = async () => {
+            const btn = document.getElementById('btn-check-clips');
+            try {
+                await API.post('/api/check_clips', {});
+            } catch (e) {
+                showToast('Clip check failed to start: ' + e.message, 'error');
+                return;
+            }
+            btn.disabled = true;
+            showToast('Checking rendered clips with speech recognition...', 'info');
+            const poll = setInterval(async () => {
+                try {
+                    const status = await API.get('/api/status/audio');
+                    await loadChunks(false);
+                    if (!status.running) {
+                        clearInterval(poll);
+                        btn.disabled = false;
+                        const summary = (status.logs || []).filter(l => l.startsWith('Clip check')).join(' ');
+                        showToast(summary || 'Clip check finished', summary.includes('end early:') ? 'warning' : 'info');
+                    }
+                } catch (e) {
+                    console.error('Clip check poll error', e);
+                }
+            }, 3000);
+        };
+
         window.renderAll = async (regenerateAll = false) => {
             isRenderingAll = true;
             document.getElementById('btn-batch-fast').style.display = 'none';
@@ -2502,8 +2657,11 @@
                         const stillGenerating = updated.filter(c =>
                             indices.includes(c.id) && c.status === 'generating'
                         );
+                        // CLAUDE CODE: The render task also waits for clip checks and
+                        // re-renders lines that end early, so it ends when the task does.
+                        const audioStatus = await API.get('/api/status/audio');
 
-                        if (stillGenerating.length === 0) {
+                        if (!audioStatus.running && stillGenerating.length === 0) {
                             clearInterval(pollInterval);
                             // Clear highlights
                             document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
@@ -2577,8 +2735,11 @@
                         const stillGenerating = updated.filter(c =>
                             indices.includes(c.id) && c.status === 'generating'
                         );
+                        // CLAUDE CODE: The render task also waits for clip checks and
+                        // re-renders lines that end early, so it ends when the task does.
+                        const audioStatus = await API.get('/api/status/audio');
 
-                        if (stillGenerating.length === 0) {
+                        if (!audioStatus.running && stillGenerating.length === 0) {
                             clearInterval(pollInterval);
                             document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
                             cancelRender(true);

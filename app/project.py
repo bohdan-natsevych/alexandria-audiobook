@@ -1,5 +1,6 @@
 import os
 import json
+import random
 import shutil
 import subprocess
 import threading
@@ -12,6 +13,8 @@ import logging
 import tempfile
 import numpy as np
 import soundfile as sf
+import clip_check
+import ref_check
 from utils import atomic_json_write
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
@@ -26,6 +29,8 @@ from pydub import AudioSegment
 MAX_CHUNK_CHARS = 500
 # CLAUDE CODE: Default silence after the chunk before a scene break; config tts.pause_scene_break_ms.
 SCENE_BREAK_PAUSE_MS = 1500
+# CLAUDE CODE: Silence between the two halves of a line rendered in halves (last clip check retry).
+HALF_JOIN_PAUSE_MS = 300
 
 # Voice config fields that change how a clip sounds; part of each clip's render signature.
 _VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
@@ -48,6 +53,10 @@ def _is_structural_text(text):
     return False
 
 
+# Places to cut a line, best first: sentence ends, clause punctuation, spaces.
+_CUT_PATTERNS = (r"[.!?…][\"'»”)]*\s", r"[,;:–—]\s", r"\s")
+
+
 def split_long_text(text, max_chars=MAX_CHUNK_CHARS):
     """Split `text` into pieces of at most max_chars, preferring sentence ends,
     then clause punctuation, then spaces. Text without any of them is cut hard."""
@@ -56,7 +65,7 @@ def split_long_text(text, max_chars=MAX_CHUNK_CHARS):
     while len(text) > max_chars:
         window = text[:max_chars + 1]
         cut = -1
-        for pattern in (r"[.!?…][\"'»”)]*\s", r"[,;:–—]\s", r"\s"):
+        for pattern in _CUT_PATTERNS:
             matches = list(re.finditer(pattern, window))
             if matches:
                 cut = matches[-1].end()
@@ -68,6 +77,27 @@ def split_long_text(text, max_chars=MAX_CHUNK_CHARS):
     if text:
         pieces.append(text)
     return pieces
+
+
+def split_in_two(text):
+    """`text` as two pieces, cut at the sentence end nearest its middle, else at
+    clause punctuation, else at a space (each only in the middle half of the
+    text, a space anywhere as the last resort); [text] when there is no place to cut."""
+    text = text.strip()
+    middle = len(text) / 2
+    for n, pattern in enumerate(_CUT_PATTERNS):
+        cuts = [m.end() for m in re.finditer(pattern, text) if 0 < m.end() < len(text)]
+        if n < len(_CUT_PATTERNS) - 1:
+            cuts = [c for c in cuts if len(text) / 4 <= c <= len(text) * 3 / 4]
+        if cuts:
+            cut = min(cuts, key=lambda c: abs(c - middle))
+            return [text[:cut].strip(), text[cut:].strip()]
+    return [text]
+
+
+def check_failed(chunk):
+    """True for a line whose clip failed the clip check and was not accepted."""
+    return chunk.get("status") == "error" and (chunk.get("check") or {}).get("ok") is False
 
 
 def _make_chunk(speaker, text, instruct, pause_after=None):
@@ -155,6 +185,8 @@ class ProjectManager:
 
         self.engine = None
         self._chunks_lock = threading.Lock()  # Thread-safe file writes
+        # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
+        self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
     def get_engine(self):
         if self.engine:
@@ -184,6 +216,145 @@ class ProjectManager:
                 return json.load(f).get("tts", {})
         except Exception:
             return {}
+
+    # --- Clip checks --------------------------------------------------------
+    # CLAUDE CODE: A rendered clip of a line with at least clip_check.MIN_WORDS
+    # words is "checking" until Whisper has heard its ending: then "done", or
+    # "error" with chunk["check"]["ok"] False. chunk["check"] records the result
+    # for the clip at chunk["check"]["audio"]; "accepted" marks a failed clip the
+    # user kept. tts.check_clips (default on) turns the checks off.
+
+    def _checks_enabled(self):
+        return bool(self._load_tts_config().get("check_clips", True))
+
+    def _clip_fields(self, text, audio_path, render_sig):
+        """Chunk fields for a freshly rendered clip and whether it must be checked.
+
+        CLAUDE CODE: clip_version is new for every rendered clip (a re-render keeps the
+        file name); the Editor puts it in the audio URL so the browser fetches a clip
+        again only after it was re-rendered."""
+        check = self._checks_enabled() and clip_check.needs_check(text)
+        return {"status": "checking" if check else "done", "audio_path": audio_path,
+                "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
+
+    def _submit_checks(self, jobs):
+        """Queue (uid, audio_path, render_sig, text) clips for the clip check."""
+        language = ref_check.whisper_language(self._load_tts_config().get("language", "English"))
+        for uid, audio_path, render_sig, text in jobs:
+            self.clip_checker.submit({"uid": uid, "audio_path": audio_path, "render_sig": render_sig,
+                                      "text": text, "language": language,
+                                      "path": os.path.join(self.root_dir, audio_path)})
+
+    def _apply_check_result(self, job, ok, heard, error):
+        """Store a check result on its line, unless the line was edited or re-rendered meanwhile."""
+        with self._chunks_lock:
+            if not os.path.exists(self.chunks_path):
+                return
+            chunks = self._read_chunks()
+            chunk = next((c for c in chunks if c["uid"] == job["uid"]), None)
+            if (chunk is None or chunk.get("status") != "checking"
+                    or chunk.get("audio_path") != job["audio_path"]
+                    or chunk.get("render_sig") != job["render_sig"]):
+                return
+            line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
+            if error is not None:
+                # A check that cannot run (e.g. Whisper fails to load) leaves the clip unchecked.
+                print(f"Clip check could not run for {line}: {error}")
+                chunk["status"] = "done"
+                chunk["check"] = {"audio": job["audio_path"], "error": error}
+            else:
+                chunk["status"] = "done" if ok else "error"
+                chunk["check"] = {"audio": job["audio_path"], "ok": bool(ok), "heard": heard}
+                if not ok:
+                    print(f"Clip check: {line} ends early; heard '...{heard[-80:]}'")
+            atomic_json_write(chunks, self.chunks_path)
+
+    def _release_unchecked(self, jobs):
+        """Lines whose check was dropped (cancelled) go back to done, unchecked."""
+        uids = {(job["uid"], job["audio_path"]) for job in jobs}
+        if not uids:
+            return
+        with self._chunks_lock:
+            chunks = self._read_chunks()
+            for chunk in chunks:
+                if chunk.get("status") == "checking" and (chunk["uid"], chunk.get("audio_path")) in uids:
+                    chunk["status"] = "done"
+            atomic_json_write(chunks, self.chunks_path)
+
+    def _wait_for_checks(self, cancel_check):
+        """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""
+        if self.clip_checker.wait(cancel_check):
+            return True
+        self._release_unchecked(self.clip_checker.drop_pending())
+        return False
+
+    def accept_clip(self, index):
+        """Keep the clip of a line that failed the clip check (Whisper misheard it).
+        Returns (chunk, error message)."""
+        with self._chunks_lock:
+            if not os.path.exists(self.chunks_path):
+                return None, "No chunks"
+            chunks = self._read_chunks()
+            if not (0 <= index < len(chunks)):
+                return None, "Invalid chunk index"
+            chunk = chunks[index]
+            if not check_failed(chunk):
+                return None, "This line has no failed clip check"
+            path = chunk.get("audio_path")
+            if not path or not os.path.exists(os.path.join(self.root_dir, path)):
+                return None, "The line's audio file is missing"
+            chunk["status"] = "done"
+            chunk["check"]["accepted"] = True
+            atomic_json_write(chunks, self.chunks_path)
+            return chunk, None
+
+    def clip_review(self, index):
+        """The clip check result of a line with its words compared to what was heard.
+        Returns (review, error message)."""
+        chunks = self.load_chunks()
+        if not (0 <= index < len(chunks)):
+            return None, "Invalid chunk index"
+        chunk = chunks[index]
+        check = chunk.get("check") or {}
+        if "heard" not in check:
+            return None, "This line has no clip check result"
+        language = ref_check.whisper_language(self._load_tts_config().get("language", "English"))
+        line, heard = clip_check.compare_words(chunk.get("text", ""), check["heard"], language)
+        return {"id": index, "speaker": chunk.get("speaker"), "status": chunk.get("status"),
+                "audio_path": chunk.get("audio_path"), "clip_version": chunk.get("clip_version"),
+                "ok": check.get("ok"), "accepted": bool(check.get("accepted")),
+                "can_accept": check_failed(chunk), "line": line, "heard": heard}, None
+
+    def check_existing_clips(self, indices=None, cancel_check=None):
+        """Check up-to-date clips that have no check result yet (all, or those of `indices`).
+
+        Lines whose ending is not heard become "error"; Render Pending re-renders
+        them. Returns {"checked": count, "failed": [row ids]}.
+        """
+        self.refresh_stale()
+        wanted = None if indices is None else set(indices)
+        jobs = []
+        with self._chunks_lock:
+            chunks = self._read_chunks()
+            for chunk in chunks:
+                path = chunk.get("audio_path")
+                check = chunk.get("check") or {}
+                if ((wanted is not None and chunk.get("id") not in wanted)
+                        or chunk.get("status") not in ("done", "checking")
+                        or not path or not os.path.exists(os.path.join(self.root_dir, path))
+                        or not clip_check.needs_check(chunk.get("text", ""))
+                        or (check.get("audio") == path and "ok" in check)):
+                    continue
+                chunk["status"] = "checking"
+                jobs.append((chunk["uid"], path, chunk.get("render_sig"), chunk.get("text", "")))
+            if jobs:
+                atomic_json_write(chunks, self.chunks_path)
+        print(f"Checking {len(jobs)} clip(s) with speech recognition...")
+        self._submit_checks(jobs)
+        self._wait_for_checks(cancel_check)
+        uids = {uid for uid, _, _, _ in jobs}
+        failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
+        return {"checked": len(jobs), "failed": failed}
 
     def _load_voice_config(self):
         if os.path.exists(self.voice_config_path):
@@ -510,10 +681,12 @@ class ProjectManager:
                 return False, "Generated audio has 0 duration"
 
             audio_path = self._store_clip(temp_path, uid, canonical_speaker)
-            missing = self._update_chunks_by_uid(
-                {uid: {"status": "done", "audio_path": audio_path, "render_sig": render_sig}})
+            fields, check = self._clip_fields(text, audio_path, render_sig)
+            missing = self._update_chunks_by_uid({uid: fields})
             if missing:
                 return False, "Chunk was deleted while it was rendered"
+            if check:
+                self._submit_checks([(uid, audio_path, render_sig, text)])
             return True, audio_path
 
         except Exception as e:
@@ -545,7 +718,11 @@ class ProjectManager:
         problems = []
         for chunk in spoken:
             path = chunk.get("audio_path")
-            if chunk.get("status") != "done":
+            if check_failed(chunk):
+                problems.append((chunk, "ends early"))
+            elif chunk.get("status") == "checking":
+                problems.append((chunk, "not checked yet"))
+            elif chunk.get("status") != "done":
                 problems.append((chunk, "out of date" if path and chunk.get("status") == "pending"
                                  else chunk.get("status") or "not rendered"))
             elif not path or not os.path.exists(os.path.join(self.root_dir, path)):
@@ -937,7 +1114,7 @@ class ProjectManager:
         return reordered
 
     def generate_chunks_batch(self, indices, batch_seed=-1, batch_size=4, progress_callback=None,
-                               batch_group_by_type=True, cancel_check=None):
+                               batch_group_by_type=True, cancel_check=None, split_halves=False):
         """Generate multiple chunks using batch TTS API with a single seed.
 
         Args:
@@ -948,6 +1125,7 @@ class ProjectManager:
             batch_group_by_type: Group indices by voice type before batching for
                 GPU efficiency. When False, indices are batched in sequential order.
             cancel_check: Optional callable returning True when cancellation is requested
+            split_halves: Render each line as two halves (split_in_two) joined into one clip
 
         Returns:
             dict with 'completed', 'failed', and 'cancelled' keys. A chunk is
@@ -1007,23 +1185,32 @@ class ProjectManager:
             # Build batch request data
             batch_chunks = []
             render_sigs = {}
+            halves = {}  # idx -> the request keys of its two halves
             for idx in batch_indices:
                 chunk = chunk_by_index[idx]
                 # Resolve aliases so batch uses canonical speaker config
                 canonical = self._resolve_alias(chunk.get("speaker", ""), voice_config)
                 render_sigs[idx] = self.render_signature(chunk, voice_config, tts_cfg)
-                batch_chunks.append({
-                    "index": idx,
-                    "text": chunk.get("text", ""),
-                    "instruct": chunk.get("instruct", ""),
-                    "speaker": canonical
-                })
+                pieces = split_in_two(chunk.get("text", "")) if split_halves else [chunk.get("text", "")]
+                keys = [idx] if len(pieces) == 1 else [f"{idx}_{n + 1}" for n in range(len(pieces))]
+                if len(keys) > 1:
+                    halves[idx] = keys
+                for key, piece in zip(keys, pieces):
+                    batch_chunks.append({
+                        "index": key,
+                        "text": piece,
+                        "instruct": chunk.get("instruct", ""),
+                        "speaker": canonical
+                    })
             attempted.update(batch_indices)
 
             # Call batch TTS with single seed
             batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed)
+            if halves:
+                batch_results = self._join_halves(batch_results, halves)
 
             updates = {}
+            check_jobs = []
             for idx in batch_results["completed"]:
                 uid = uid_by_index.get(idx)
                 temp_path = os.path.join(self.root_dir, f"temp_batch_{idx}.wav")
@@ -1038,7 +1225,10 @@ class ProjectManager:
                         raise ValueError("Audio has 0 duration")
                     speaker = self._resolve_alias(chunk_by_index[idx].get("speaker", ""), voice_config)
                     audio_path = self._store_clip(temp_path, uid, speaker)
-                    updates[uid] = {"status": "done", "audio_path": audio_path, "render_sig": render_sigs[idx]}
+                    text = chunk_by_index[idx].get("text", "")
+                    updates[uid], check = self._clip_fields(text, audio_path, render_sigs[idx])
+                    if check:
+                        check_jobs.append((uid, audio_path, render_sigs[idx], text))
                     results["completed"].append(idx)
                     results["audio_seconds"] += self._clip_seconds(audio_path)
                     print(f"Chunk {idx} completed: {audio_path}")
@@ -1060,8 +1250,10 @@ class ProjectManager:
                     results["failed"].append((idx, "TTS engine returned no result for this chunk"))
                     updates[uid_by_index[idx]] = {"status": "error"}
 
-            for uid in self._update_chunks_by_uid(updates):
+            deleted = self._update_chunks_by_uid(updates)
+            for uid in deleted:
                 print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
+            self._submit_checks([job for job in check_jobs if job[0] not in deleted])
 
             if progress_callback:
                 progress_callback(len(results["completed"]), len(results["failed"]), total)
@@ -1075,6 +1267,70 @@ class ProjectManager:
         results["wall_seconds"] = time.time() - t_start
         print(f"Batch generation complete: {len(results['completed'])} succeeded, "
               f"{len(results['failed'])} failed, {results['cancelled']} cancelled; {throughput_text(results)}")
+        return results
+
+    def _join_halves(self, batch_results, halves):
+        """Batch results with each line's two rendered halves joined into its
+        temp_batch_{idx}.wav (HALF_JOIN_PAUSE_MS apart); a line fails when a half failed."""
+        half_keys = {key for keys in halves.values() for key in keys}
+        completed = set(batch_results["completed"])
+        errors = dict(batch_results["failed"])
+        joined = {"completed": [i for i in batch_results["completed"] if i not in half_keys],
+                  "failed": [(i, e) for i, e in batch_results["failed"] if i not in half_keys]}
+        for idx, keys in halves.items():
+            paths = [os.path.join(self.root_dir, f"temp_batch_{key}.wav") for key in keys]
+            try:
+                missing = [key for key in keys if key not in completed]
+                if missing:
+                    joined["failed"].append((idx, "; ".join(errors.get(k, "no audio for a half") for k in missing)))
+                    continue
+                parts = [sf.read(p, dtype="float32") for p in paths]
+                sr = parts[0][1]
+                if any(rate != sr for _, rate in parts):
+                    raise ValueError("halves have different sample rates")
+                gap = np.zeros(sr * HALF_JOIN_PAUSE_MS // 1000, dtype=np.float32)
+                audio = np.concatenate([parts[0][0], gap] + [a for a, _ in parts[1:]])
+                sf.write(os.path.join(self.root_dir, f"temp_batch_{idx}.wav"), audio, sr)
+                joined["completed"].append(idx)
+            except Exception as e:
+                joined["failed"].append((idx, f"Joining the halves failed: {e}"))
+            finally:
+                for p in paths:
+                    if os.path.exists(p):
+                        os.remove(p)
+        return joined
+
+    def render_with_checks(self, indices, first_pass, batch_size, progress_callback=None,
+                           cancel_check=None, log=print):
+        """Render lines with first_pass(indices), then re-render the lines whose
+        clip check failed, after every other line, up to tts.check_retry_passes
+        times (default 3). Each retry uses a new random seed; the last one renders
+        each line as two halves joined into one clip.
+
+        Returns first_pass's results plus "check_failed": row ids of lines that
+        still fail after the last retry.
+        """
+        results = first_pass(indices)
+        results["check_failed"] = []
+        if not self._checks_enabled():
+            return results
+        passes = max(0, int(self._load_tts_config().get("check_retry_passes", 3)))
+        chunks = self.load_chunks()
+        uids = {chunks[i]["uid"] for i in indices if 0 <= i < len(chunks)}
+        for n in range(1, passes + 2):
+            log("Waiting for clip checks...")
+            if not self._wait_for_checks(cancel_check):
+                log("[CANCEL] Clip checks stopped; unchecked lines stay done")
+                break
+            failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
+            results["check_failed"] = failed
+            if not failed or n > passes or (cancel_check and cancel_check()):
+                break
+            halves = n == passes
+            log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) end early"
+                + (", rendering each as two halves" if halves else ""))
+            self.generate_chunks_batch(failed, random.randrange(1, 2 ** 31), batch_size, progress_callback,
+                                       cancel_check=cancel_check, split_halves=halves)
         return results
 
 

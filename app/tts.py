@@ -143,6 +143,17 @@ class TTSEngine:
         import ru_stress
         return ru_stress.prepare(text)
 
+    def _clone_non_streaming(self):
+        """non_streaming_mode for local clone renders.
+
+        CLAUDE CODE: The Qwen Russian Stress fine-tune was trained only on the
+        streaming text layout (the line fed alongside the audio frames, which is
+        also what its model card's generate_voice_clone defaults use). Given the
+        whole line before the audio (non-streaming), it ended most long lines
+        early. Qwen Base keeps the non-streaming layout.
+        """
+        return self._clone_engine() != "qwen_stress"
+
     def max_clone_ref_seconds(self):
         """Longest usable reference clip for clone voices, or None for no limit."""
         if self._prefer_espeech_clone():
@@ -1326,7 +1337,7 @@ class TTSEngine:
                 text=text,
                 language=self._language,
                 voice_clone_prompt=prompt,
-                non_streaming_mode=True,
+                non_streaming_mode=self._clone_non_streaming(),
                 max_new_tokens=self._max_new_tokens,
                 **gen_extra,
             )
@@ -1649,7 +1660,7 @@ class TTSEngine:
                             text=[sb_texts[p] for p in positions],
                             language=[self._language] * len(positions),
                             voice_clone_prompt=prompt,
-                            non_streaming_mode=True,
+                            non_streaming_mode=self._clone_non_streaming(),
                             max_new_tokens=self._max_new_tokens,
                             **gen_extra,
                         )

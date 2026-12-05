@@ -1,0 +1,187 @@
+"""CLAUDE CODE: Check that a rendered clip speaks its line to the end.
+
+A TTS model can end a clip before the end of its line (sampling can emit the
+end-of-speech token early, more often on long lines). Whisper transcribes the
+last seconds of each clip on the CPU while the GPU keeps rendering; a line
+whose last words are not heard is marked "error", so the render retries it and
+exports refuse it until it passes or is accepted in the Editor.
+"""
+import difflib
+import queue
+import threading
+
+import ref_check
+
+# Lines with fewer words are not checked: they practically never end early, and
+# Whisper is unreliable on sub-second clips.
+MIN_WORDS = 3
+# The line's ending is its last TAIL_WORDS words. Whisper writes numbers as
+# digits and mishears invented names, so words are compared fuzzily.
+TAIL_WORDS = 4
+TAIL_MATCH = 0.7
+LAST_WORD_MATCH = 0.6
+# Whisper sometimes returns only the last phrase of a window, so a clip that
+# fails in the first window is heard again in the second before it fails.
+TAIL_WINDOWS_SECONDS = (20, 12)
+
+
+def _words(text, language=None):
+    return ref_check._normalize(text, language).split()
+
+
+def _ratio(a, b):
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def needs_check(text):
+    return len(_words(text)) >= MIN_WORDS
+
+
+def ending_heard(expected, heard, language=None):
+    """True when the transcript `heard` ends with the last words of `expected`.
+
+    The line's last word must be among the last three heard words (Whisper may
+    add a word or two at the end), and its last TAIL_WORDS words must match a
+    run of the last heard words. `language` (a Whisper language name) spells out
+    the line's numbers the way Whisper writes them.
+    """
+    exp, got = _words(expected, language), _words(heard, language)
+    if not exp:
+        return True
+    if not got:
+        return False
+    tail = exp[-TAIL_WORDS:]
+    recent = got[-(len(tail) + 2):]
+    if max(_ratio(tail[-1], w) for w in recent[-3:]) < LAST_WORD_MATCH:
+        return False
+    target = " ".join(tail)
+    best = 0.0
+    for size in range(max(1, len(tail) - 1), len(tail) + 2):
+        for start in range(max(1, len(recent) - size + 1)):
+            best = max(best, _ratio(target, " ".join(recent[start:start + size])))
+    return best >= TAIL_MATCH
+
+
+_STATE_ORDER = ("missing", "extra", "similar", "same", "before")
+
+
+def compare_words(expected, heard, language=None):
+    """Word-by-word comparison of a line with the transcript of its clip's end, for review.
+
+    Returns (line, heard): lists of [word as written, state]. States: "same";
+    "similar" (a fuzzy match, e.g. a misheard name); "missing" (a line word not
+    heard); "extra" (heard, not in the line); "before" (words before the first
+    match: the transcript covers only the clip's last seconds); "" for a token
+    with no letters or digits.
+    """
+    def tokens(text):
+        display = str(text or "").split()
+        flat, owner = [], []
+        for i, word in enumerate(display):
+            for w in _words(word, language):
+                flat.append(w)
+                owner.append(i)
+        return display, flat, owner
+
+    exp_display, exp, exp_owner = tokens(expected)
+    got_display, got, got_owner = tokens(heard)
+    exp_state, got_state = ["missing"] * len(exp), ["extra"] * len(got)
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+        if op == "equal":
+            exp_state[i1:i2] = ["same"] * (i2 - i1)
+            got_state[j1:j2] = ["same"] * (j2 - j1)
+        elif op == "replace":
+            for k in range(min(i2 - i1, j2 - j1)):
+                if _ratio(exp[i1 + k], got[j1 + k]) >= LAST_WORD_MATCH:
+                    exp_state[i1 + k] = got_state[j1 + k] = "similar"
+    for states in (exp_state, got_state):
+        first = next((n for n, s in enumerate(states) if s in ("same", "similar")), 0)
+        states[:first] = ["before"] * first
+
+    def per_token(display, owner, states):
+        merged = [set() for _ in display]
+        for n, state in enumerate(states):
+            merged[owner[n]].add(state)
+        return [[word, next((s for s in _STATE_ORDER if s in found), "")]
+                for word, found in zip(display, merged)]
+
+    return per_token(exp_display, exp_owner, exp_state), per_token(got_display, got_owner, got_state)
+
+
+def check_clip(path, text, language):
+    """(ending heard, transcript of the last window heard) for a clip of `text`."""
+    import soundfile as sf
+
+    seconds = sf.info(path).duration
+    heard = ""
+    for n, window in enumerate(TAIL_WINDOWS_SECONDS):
+        if n and seconds <= window:
+            break  # this window would hear the same audio again
+        heard = ref_check.transcribe(path, language=language, last_seconds=window)
+        if ending_heard(text, heard, language):
+            return True, heard
+    return False, heard
+
+
+class ClipChecker:
+    """Checks submitted clips one at a time on a background thread.
+
+    A job is a dict with "path", "text" and "language" plus any keys the caller
+    needs back; on_result(job, ok, heard, error) receives each result, with
+    error set (and ok None) when the check itself could not run.
+    """
+
+    def __init__(self, on_result, check_fn=check_clip):
+        self._on_result = on_result
+        self._check_fn = check_fn
+        self._queue = queue.Queue()
+        self._cond = threading.Condition()
+        self._pending = 0
+        self._thread = None
+
+    def submit(self, job):
+        with self._cond:
+            self._pending += 1
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="clip-check", daemon=True)
+                self._thread.start()
+        self._queue.put(job)
+
+    def _run(self):
+        while True:
+            job = self._queue.get()
+            try:
+                try:
+                    ok, heard = self._check_fn(job["path"], job["text"], job["language"])
+                    error = None
+                except Exception as e:
+                    ok, heard, error = None, "", str(e)
+                self._on_result(job, ok, heard, error)
+            except Exception as e:
+                print(f"Clip check result could not be saved: {e}")
+            finally:
+                with self._cond:
+                    self._pending -= 1
+                    self._cond.notify_all()
+
+    def wait(self, cancel_check=None):
+        """Wait until every submitted clip is checked; False when cancel_check() fires first."""
+        with self._cond:
+            while self._pending:
+                if cancel_check and cancel_check():
+                    return False
+                self._cond.wait(0.5)
+        return True
+
+    def drop_pending(self):
+        """Take the clips not checked yet off the queue; returns their jobs."""
+        dropped = []
+        while True:
+            try:
+                dropped.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        with self._cond:
+            self._pending -= len(dropped)
+            self._cond.notify_all()
+        return dropped

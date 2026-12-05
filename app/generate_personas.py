@@ -655,7 +655,7 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
             ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * 0.85))
             continue
         heard = transcribe(wav_path, language)
-        score = text_match(ref_text, heard)
+        score = text_match(ref_text, heard, language)
         print(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
         candidate = (score, -abs(seconds - REF_TARGET_SECONDS), wav_path, ref_text)
         if best is None or candidate[:2] > best[:2]:
@@ -1159,7 +1159,7 @@ def main():
     llm_cfg = config.get("llm", {})
     base_url = llm_cfg.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_cfg.get("api_key", "local")
-    model_name = llm_cfg.get("model_name", "qwen3.6-35b-a3b")
+    model_name = llm_cfg.get("model_name", "qwen4-35b-a3b")
 
     client = OpenAI(base_url=base_url, api_key=api_key)
 

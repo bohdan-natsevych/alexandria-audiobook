@@ -9,6 +9,7 @@ CRITICAL RULES — NEVER VIOLATE THESE:
 - NEVER drop text. When you split or restructure an entry, every sentence from the original MUST appear in exactly one output entry. The combined text of all output entries must account for ALL text from all input entries. Dropping even a single sentence is a critical failure.
 - NEVER change the author's wording, tense, person, or phrasing. If the source text says "I did so", keep "I did so" — do NOT rewrite it as "Watson did so" or any other form.
 - Every word of the input entries appears exactly once, in the same order, in your output. Never add words such as a character's name.
+- When a fix needs information the source does not give (who speaks, where to split), leave the entry as it is. An unchanged entry is always acceptable; a guessed one is not.
 - DIALOGUE DASH means any of these characters: en dash "–", em dash "—", hyphen "-".
 - NEVER change punctuation — dashes (--), ellipses (...), quotes, or any other punctuation must stay exactly as they appear. The only exception is a DIALOGUE DASH that starts a character's speech: it is not part of the spoken words, so never include it at the start of a CHARACTER entry's "text".
 - NEVER translate. Keep every "text" in the language it is written in (Russian stays Russian), even though these instructions and examples are in English. Keep "speaker" labels in the alphabet they are written in (a Russian script uses labels like КЕННЕТ; never transliterate them), keep "NARRATOR" as "NARRATOR", and write "instruct" in English.
@@ -44,7 +45,8 @@ FIXES TO APPLY:
    RIGHT: {"speaker": "NARRATOR", "text": "Надо было уходить раньше, с досадой подумала Марта, теперь уже поздно.", "instruct": "Neutral, even narration."}
 
 3. SPLIT DIALOGUE OUT OF NARRATOR ENTRIES
-   A NARRATOR entry must NOT contain quoted dialogue. If it does, extract the dialogue as a CHARACTER entry. ALL parts of the original text must be preserved — both the narration AND the dialogue must appear in the output, plus any trailing narration as a separate NARRATOR entry.
+   Extract quoted or DIALOGUE DASH words from a NARRATOR entry as a CHARACTER entry only when the source shows which character in the scene says them aloud at that moment. Otherwise the words are part of the author's narration: keep the entry unchanged.
+   Extracting MOVES the words: they leave the NARRATOR entry. The narration before the dialogue, the dialogue, and the narration after it each appear exactly once, in the original order.
    WRONG: {"speaker": "NARRATOR", "text": "He examined the paper carefully. \"The name of the maker, no doubt; or his monogram, rather.\" His eyes narrowed as he spoke.", "instruct": "Neutral, even narration."}
    RIGHT:
      {"speaker": "NARRATOR", "text": "He examined the paper carefully.", "instruct": "Neutral, even narration."}

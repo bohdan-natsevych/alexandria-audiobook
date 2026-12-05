@@ -262,14 +262,18 @@ def test_save_tts_render_settings_roundtrip():
     base = {"llm": original["llm"], "prompts": original.get("prompts"), "generation": original.get("generation")}
     try:
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "reference_only",
-                                                      "max_chunk_chars": 350, "max_new_tokens": 1536}})
+                                                      "max_chunk_chars": 350, "max_new_tokens": 1536,
+                                                      "check_clips": False, "check_retry_passes": 5}})
         assert_status(r, 200)
         saved = get("/api/config").json().get("tts", {})
-        got = (saved.get("clone_instruct_mode"), saved.get("max_chunk_chars"), saved.get("max_new_tokens"))
-        if got != ("reference_only", 350, 1536):
+        got = (saved.get("clone_instruct_mode"), saved.get("max_chunk_chars"), saved.get("max_new_tokens"),
+               saved.get("check_clips"), saved.get("check_retry_passes"))
+        if got != ("reference_only", 350, 1536, False, 5):
             raise TestFailure(f"TTS render settings not persisted: {got}")
         r = post("/api/config", json={**base, "tts": {**tts, "clone_instruct_mode": "_bad_mode_"}})
         assert_status(r, 422, "an unknown clone_instruct_mode must be rejected")
+        r = post("/api/config", json={**base, "tts": {**tts, "check_retry_passes": 11}})
+        assert_status(r, 422, "check_retry_passes above 10 must be rejected")
     finally:
         post("/api/config", json={**base, "tts": tts})
 
@@ -471,6 +475,12 @@ def test_list_scripts():
 def test_load_script():
     if not shared.get("has_script"):
         raise TestFailure("SKIP: no annotated script loaded")
+    # CLAUDE CODE: Loading a script deletes chunks.json, and the rebuilt chunks get new
+    # uids, so every rendered line loses its clip. Only load into a project with no audio.
+    r = get("/api/chunks")
+    assert_status(r, 200)
+    if any(c.get("audio_path") for c in r.json()):
+        raise TestFailure("SKIP: loading a script would unlink the project's rendered clips")
     r = post("/api/scripts/load", json={"name": f"{TEST_PREFIX}script"})
     assert_status(r, 200)
     data = r.json()
@@ -632,6 +642,32 @@ def test_update_chunk_pause_after_negative():
 def test_update_chunk_404():
     r = post("/api/chunks/99999", json={"text": "nope"})
     assert_status(r, 404)
+
+
+def test_accept_chunk_clip_invalid():
+    r = post("/api/chunks/99999/accept", json={})
+    assert_status(r, 400, "accepting the clip of a missing line must fail")
+
+
+def test_check_review_invalid():
+    r = get("/api/chunks/99999/check_review")
+    assert_status(r, 400, "reviewing the clip of a missing line must fail")
+
+
+def test_check_clips_with_no_lines():
+    # An empty selection checks nothing, so the test never loads speech recognition.
+    r = post("/api/check_clips", json={"indices": []})
+    if r.status_code == 400:
+        raise TestFailure("SKIP: audio generation is running")
+    assert_status(r, 200)
+    for _ in range(50):
+        status = get("/api/status/audio").json()
+        if not status["running"]:
+            break
+        time.sleep(0.2)
+    logs = " ".join(status["logs"])
+    if "0 clip(s) checked" not in logs:
+        raise TestFailure(f"Unexpected clip check log: {logs}")
 
 
 def test_insert_chunk():
@@ -1325,6 +1361,9 @@ def run_all_tests():
     run_test("update_chunk_pause_after_zero", test_update_chunk_pause_after_zero)
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)
     run_test("update_chunk_404", test_update_chunk_404)
+    run_test("accept_chunk_clip_invalid", test_accept_chunk_clip_invalid)
+    run_test("check_review_invalid", test_check_review_invalid)
+    run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
     run_test("insert_chunk_404", test_insert_chunk_404)
     run_test("delete_chunk", test_delete_chunk)

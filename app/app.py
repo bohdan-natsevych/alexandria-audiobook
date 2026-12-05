@@ -266,6 +266,10 @@ class TTSConfig(BaseModel):
     clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_and_traits"
     max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
     max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
+    # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
+    # early are re-rendered after the others, up to check_retry_passes times (the last time in two halves).
+    check_clips: bool = True
+    check_retry_passes: int = Field(default=3, ge=0, le=10)
     batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
     pause_between_speakers_ms: int = 500  # silence (ms) between different speakers during merge
     pause_same_speaker_ms: int = 250  # silence (ms) when same speaker continues during merge
@@ -323,6 +327,9 @@ class ChunkUpdate(BaseModel):
 
 class BatchGenerateRequest(BaseModel):
     indices: List[int]
+
+class CheckClipsRequest(BaseModel):
+    indices: Optional[List[int]] = None  # None = every line
 
 class VoiceDesignPreviewRequest(BaseModel):
     description: str
@@ -541,7 +548,7 @@ async def get_config():
         "llm": {
             "base_url": "http://127.0.0.1:8080/v1",
             "api_key": "local",
-            "model_name": "qwen3.6-35b-a3b"
+            "model_name": "qwen4-35b-a3b"
         },
         "tts": {
             "mode": "local",
@@ -559,7 +566,9 @@ async def get_config():
             "pause_scene_break_ms": 1500,
             "clone_instruct_mode": "line_and_traits",
             "max_chunk_chars": 500,
-            "max_new_tokens": 2048
+            "max_new_tokens": 2048,
+            "check_clips": True,
+            "check_retry_passes": 3
         },
         "generation": {
             "chunk_size": 3000,
@@ -1244,6 +1253,14 @@ async def delete_m4b_cover():
         os.remove(cover_path)
     return {"status": "removed"}
 
+def _log_check_failures(failed_ids):
+    """CLAUDE CODE: Report lines that still end early after the clip check retries."""
+    if failed_ids:
+        rows = ", ".join(f"#{i + 1}" for i in failed_ids[:30]) + (" ..." if len(failed_ids) > 30 else "")
+        process_state["audio"]["logs"].append(
+            f"Clip check: {len(failed_ids)} line(s) still end early: {rows}. Listen to them in the Editor "
+            f"and press Accept if the line is complete, or render them again.")
+
 @app.post("/api/generate_batch")
 async def generate_batch_endpoint(request: BatchGenerateRequest, background_tasks: BackgroundTasks):
     """Generate multiple chunks in parallel using configured worker count."""
@@ -1279,8 +1296,11 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
             f"Starting parallel generation of {total} chunks with {workers} workers..."
         ]
         try:
-            results = project_manager.generate_chunks_parallel(
-                indices, workers, progress_callback, cancel_check=cancel_check
+            results = project_manager.render_with_checks(
+                indices,
+                lambda idx: project_manager.generate_chunks_parallel(
+                    idx, workers, progress_callback, cancel_check=cancel_check),
+                workers, progress_callback, cancel_check, log=process_state["audio"]["logs"].append,
             )
             completed = len(results["completed"])
             failed = len(results["failed"])
@@ -1293,6 +1313,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
             if results["failed"]:
                 for idx, err in results["failed"]:
                     process_state["audio"]["logs"].append(f"  Chunk {idx} failed: {err}")
+            _log_check_failures(results.get("check_failed", []))
         except Exception as e:
             logger.error(f"Batch generation error: {e}")
             process_state["audio"]["logs"].append(f"Batch generation error: {e}")
@@ -1345,10 +1366,14 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
             f"Starting batch generation of {total} chunks (batch_size={batch_size}, seed={batch_seed})..."
         ]
         try:
-            results = project_manager.generate_chunks_batch(
-                indices, batch_seed, batch_size, progress_callback,
-                batch_group_by_type=batch_group_by_type,
-                cancel_check=cancel_check,
+            results = project_manager.render_with_checks(
+                indices,
+                lambda idx: project_manager.generate_chunks_batch(
+                    idx, batch_seed, batch_size, progress_callback,
+                    batch_group_by_type=batch_group_by_type,
+                    cancel_check=cancel_check,
+                ),
+                batch_size, progress_callback, cancel_check, log=process_state["audio"]["logs"].append,
             )
             completed = len(results["completed"])
             failed = len(results["failed"])
@@ -1361,6 +1386,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
             if results["failed"]:
                 for idx, err in results["failed"]:
                     process_state["audio"]["logs"].append(f"  Chunk {idx} failed: {err}")
+            _log_check_failures(results.get("check_failed", []))
         except Exception as e:
             logger.error(f"Batch generation error: {e}")
             process_state["audio"]["logs"].append(f"Batch generation error: {e}")
@@ -1370,6 +1396,52 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 
     background_tasks.add_task(task)
     return {"status": "started", "batch_seed": batch_seed, "batch_size": batch_size, "total_chunks": total}
+
+@app.post("/api/check_clips")
+async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
+    """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
+    or request.indices). Lines that end early become "error"; Render Pending re-renders them."""
+    if process_state["audio"]["running"]:
+        raise HTTPException(status_code=400, detail="Audio generation already running")
+
+    def cancel_check():
+        return process_state["audio"]["cancel"]
+
+    def task():
+        process_state["audio"]["running"] = True
+        process_state["audio"]["cancel"] = False
+        process_state["audio"]["logs"] = ["Checking rendered clips with speech recognition..."]
+        try:
+            result = project_manager.check_existing_clips(request.indices, cancel_check=cancel_check)
+            process_state["audio"]["logs"].append(
+                f"Clip check complete: {result['checked']} clip(s) checked, "
+                f"{len(result['failed'])} end early")
+            _log_check_failures(result["failed"])
+        except Exception as e:
+            logger.error(f"Clip check error: {e}")
+            process_state["audio"]["logs"].append(f"Clip check error: {e}")
+        finally:
+            process_state["audio"]["running"] = False
+            process_state["audio"]["cancel"] = False
+
+    background_tasks.add_task(task)
+    return {"status": "started"}
+
+@app.get("/api/chunks/{index}/check_review")
+async def chunk_check_review(index: int):
+    """CLAUDE CODE: A line's clip check result, word by word against what Whisper heard."""
+    review, error = project_manager.clip_review(index)
+    if review is None:
+        raise HTTPException(status_code=400, detail=error)
+    return review
+
+@app.post("/api/chunks/{index}/accept")
+async def accept_chunk_clip(index: int):
+    """CLAUDE CODE: Keep a clip that failed the clip check (e.g. Whisper misheard a name)."""
+    chunk, error = project_manager.accept_clip(index)
+    if chunk is None:
+        raise HTTPException(status_code=400, detail=error)
+    return chunk
 
 @app.post("/api/cancel_audio")
 async def cancel_audio():

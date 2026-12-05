@@ -336,7 +336,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
     reply was cut off, unreadable, missing a field or not a word-for-word copy
     of the chunk.
     """
-    from script_check import coverage_problems, entry_problems
+    from script_check import attempt_messages, coverage_problems, entry_problems
 
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
     usr_template = user_prompt_template or DEFAULT_USER_PROMPT
@@ -345,14 +345,12 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
     label = label or f"{chunk_num}/{total_chunks}"
 
     last_problems = []
+    rejected_reply = None
     for attempt in range(max_retries + 1):
         try:
             response = client.chat.completions.create(
                 model=model_name,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
+                messages=attempt_messages(sys_prompt, user_prompt, rejected_reply, last_problems),
                 temperature=temperature,
                 top_p=top_p,
                 presence_penalty=presence_penalty,
@@ -398,6 +396,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
         # entries: the rest of the chunk would be missing from the book.
         if finish_reason == "length":
             last_problems = [f"reply cut off at max_tokens={max_tokens}"]
+            rejected_reply = None
         else:
             entries = parse_script_reply(text)
             last_problems = entry_problems(entries) if entries else ["no JSON array in the reply"]
@@ -407,6 +406,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                 if attempt > 0:
                     print(f"  Succeeded on retry {attempt + 1}")
                 return entries
+            rejected_reply = text
 
         print(f"  Reply for chunk {label} rejected (attempt {attempt + 1} of {max_retries + 1}):")
         for problem in last_problems[:5]:
@@ -601,7 +601,7 @@ def main():
     llm_config = config.get("llm", {})
     base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
+    model_name = llm_config.get("model_name", "qwen4-35b-a3b")
 
     # Load custom prompts or use defaults
     prompts_config = config.get("prompts", {})

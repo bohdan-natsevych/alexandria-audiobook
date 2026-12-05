@@ -9,7 +9,7 @@ from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
-from script_check import carry_field, coverage_problems, entry_problems, locate_passage, words
+from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
@@ -130,14 +130,12 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
     batch_json = json.dumps([_llm_view(e) for e in batch_entries], indent=2, ensure_ascii=False)
     user_prompt = usr_template.format(context=context, batch=batch_json)
 
+    rejected_reply, problems = None, None
     for attempt in range(max_retries + 1):
         try:
             response = client.chat.completions.create(
                 model=model_name,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
+                messages=attempt_messages(sys_prompt, user_prompt, rejected_reply, problems),
                 temperature=temperature,
                 top_p=top_p,
                 presence_penalty=presence_penalty,
@@ -179,8 +177,10 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
             print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
         print()
 
+        # CLAUDE CODE: A cut-off reply is not sent back: the retry starts over.
         if finish_reason == "length":
             problems = [f"reply cut off at max_tokens={max_tokens}; consider a smaller review batch size"]
+            rejected_reply = None
         else:
             entries = parse_script_reply(text)
             problems = review_problems(batch_entries, entries)
@@ -188,6 +188,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                 if attempt > 0:
                     print(f"  Succeeded on retry {attempt + 1}")
                 return entries
+            rejected_reply = text
 
         print(f"  Reply for batch {batch_num} rejected (attempt {attempt + 1} of {max_retries + 1}):")
         for problem in problems[:5]:
@@ -384,7 +385,7 @@ def main():
     llm_config = config.get("llm", {})
     base_url = llm_config.get("base_url", "http://127.0.0.1:8080/v1")
     api_key = llm_config.get("api_key", "local")
-    model_name = llm_config.get("model_name", "qwen3.6-35b-a3b")
+    model_name = llm_config.get("model_name", "qwen4-35b-a3b")
 
     # Load custom review prompts or use defaults from review_prompts.txt
     prompts_config = config.get("prompts", {})

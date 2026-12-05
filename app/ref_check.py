@@ -8,14 +8,28 @@ recognition transcript matches ref_text best.
 
 import difflib
 import re
+import threading
 
 # The model F5-TTS itself uses to transcribe reference clips.
 ASR_MODEL = "openai/whisper-large-v3-turbo"
 # On CPU, because during persona generation the GPU already holds the
-# VoiceDesign model and part of the LLM.
+# VoiceDesign model and part of the LLM, and during rendering the TTS model.
 ASR_DEVICE = "cpu"
 
-_asr = None  # (processor, model)
+_asr = None  # (processor, model, token ids to suppress while decoding)
+_asr_lock = threading.Lock()
+
+
+def digit_token_ids(tokenizer):
+    """Ids of every vocabulary token that contains a digit.
+
+    CLAUDE CODE: Whisper writes spoken numbers as digits ("426-й"), while script
+    text spells them out ("четыреста двадцать шестой"). Suppressing these tokens
+    while decoding makes Whisper spell numbers out too (WhisperX's
+    suppress_numerals does the same).
+    """
+    return sorted(i for token, i in tokenizer.get_vocab().items()
+                  if any(ch.isdigit() for ch in tokenizer.convert_tokens_to_string([token])))
 
 
 def _get_asr():
@@ -23,14 +37,18 @@ def _get_asr():
     # transformers pipeline, whose audio preprocessing imports torchcodec, and
     # torchcodec builds that do not match the installed torch fail to load.
     global _asr
-    if _asr is None:
-        import torch
-        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+    with _asr_lock:
+        if _asr is None:
+            import torch
+            from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-        print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE}) to check reference clips...")
-        processor = WhisperProcessor.from_pretrained(ASR_MODEL)
-        model = WhisperForConditionalGeneration.from_pretrained(ASR_MODEL, dtype=torch.float32)
-        _asr = (processor, model.to(ASR_DEVICE).eval())
+            print(f"Loading speech recognition ({ASR_MODEL}, {ASR_DEVICE}) to check clips...")
+            processor = WhisperProcessor.from_pretrained(ASR_MODEL)
+            model = WhisperForConditionalGeneration.from_pretrained(ASR_MODEL, dtype=torch.float32)
+            # suppress_tokens replaces the model's default list (non-speech symbols), so keep it.
+            suppress = sorted(set(model.generation_config.suppress_tokens or [])
+                              | set(digit_token_ids(processor.tokenizer)))
+            _asr = (processor, model.to(ASR_DEVICE).eval(), suppress)
     return _asr
 
 
@@ -40,34 +58,79 @@ def whisper_language(tts_language):
     return None if lang in ("", "auto") else lang
 
 
-def transcribe(wav_path, language=None):
+def transcribe(wav_path, language=None, last_seconds=None):
+    """What Whisper hears in the clip. Whisper hears at most 30 s; last_seconds
+    limits it to the end of the clip. Numbers come out spelled as words."""
     import soundfile as sf
     import torch
     import torchaudio
 
-    processor, model = _get_asr()
+    processor, model, suppress = _get_asr()
     audio, sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
+    if last_seconds:
+        audio = audio[-int(last_seconds * sr):]
     rate = processor.feature_extractor.sampling_rate
-    waveform = torch.from_numpy(audio)
+    waveform = torch.from_numpy(audio.copy())
     if sr != rate:
         waveform = torchaudio.functional.resample(waveform, sr, rate)
     features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
     with torch.inference_mode():
-        ids = model.generate(features.to(ASR_DEVICE), language=language, task="transcribe")
+        ids = model.generate(features.to(ASR_DEVICE), language=language, task="transcribe",
+                             suppress_tokens=suppress)
     return processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
 
 
-def _normalize(text):
-    text = str(text or "").lower().replace("\u0451", "\u0435").replace("+", "")
+# CLAUDE CODE: Whisper spells numbers out (see digit_token_ids), so digits in the
+# text are spelled out too before the two are compared. Keys are Whisper language
+# names; num2words has no Chinese, so Chinese text (and Auto) keeps its digits.
+_NUMBER_WORDS_LANG = {"russian": "ru", "english": "en", "german": "de", "french": "fr", "spanish": "es",
+                      "italian": "it", "portuguese": "pt", "japanese": "ja", "korean": "ko"}
+# A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st", "2e", "1\u00ba".
+_NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
+# Suffixes that make the number an ordinal (Russian: every suffix except the
+# cardinal case endings, as in "2-\u0445", "5-\u0442\u0438", "7-\u043c\u0438").
+_ORDINAL_SUFFIXES = {"en": {"st", "nd", "rd", "th"}, "fr": {"e", "er", "re", "\u00e8re", "eme", "\u00e8me"},
+                     "es": {"\u00ba", "\u00aa"}, "it": {"\u00ba", "\u00aa"}, "pt": {"\u00ba", "\u00aa"}}
+_RU_CARDINAL_SUFFIXES = {"\u0445", "\u0443\u0445", "\u0435\u0445", "\u0451\u0445", "\u0442\u0438", "\u043c\u0438", "\u043c\u044f"}
+
+
+def spell_numbers(text, language):
+    """`text` with its numbers written as words in `language` (a Whisper language name).
+
+    Words come in their base form ("426-\u0439" -> "\u0447\u0435\u0442\u044b\u0440\u0435\u0441\u0442\u0430 \u0434\u0432\u0430\u0434\u0446\u0430\u0442\u044c \u0448\u0435\u0441\u0442\u043e\u0439" even
+    where the sentence needs "\u0448\u0435\u0441\u0442\u043e\u043c"); the comparisons are fuzzy enough for that.
+    """
+    lang = _NUMBER_WORDS_LANG.get(str(language or "").lower())
+    if not lang:
+        return text
+    from num2words import num2words
+
+    def spell(match):
+        number, suffix = int(match.group(1)), (match.group(2) or "").lower()
+        if lang == "ru":
+            ordinal = bool(suffix) and suffix not in _RU_CARDINAL_SUFFIXES
+        else:
+            ordinal = suffix in _ORDINAL_SUFFIXES.get(lang, ())
+        words = num2words(number, lang=lang, to="ordinal" if ordinal else "cardinal")
+        keep = "" if ordinal or lang == "ru" or not suffix else " " + match.group(2)
+        return f" {words}{keep} "
+
+    return _NUMBER.sub(spell, str(text or ""))
+
+
+def _normalize(text, language=None):
+    text = spell_numbers(text, language) if language else str(text or "")
+    text = text.lower().replace("\u0451", "\u0435").replace("+", "").replace("\u0301", "")
     text = re.sub(r"[^\w\s]", " ", text)
     return " ".join(text.split())
 
 
-def text_match(expected, heard):
-    """Similarity of two texts from 0 to 1, ignoring case, punctuation, stress marks and e/yo."""
-    return difflib.SequenceMatcher(None, _normalize(expected), _normalize(heard)).ratio()
+def text_match(expected, heard, language=None):
+    """Similarity of two texts from 0 to 1, ignoring case, punctuation, stress marks
+    and e/yo; with `language`, numbers written as digits match their spoken words."""
+    return difflib.SequenceMatcher(None, _normalize(expected, language), _normalize(heard, language)).ratio()
 
 
 def contains_text(haystack_lines, text):

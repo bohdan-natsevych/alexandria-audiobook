@@ -18,9 +18,11 @@ import numpy as np
 import soundfile as sf
 
 import character_guide
+import clip_check
 import generate_personas
 import generate_script
 import project
+import ref_check
 import review_script
 import ru_stress
 import tts
@@ -48,7 +50,16 @@ def _entries(*texts):
 
 
 def _source(messages):
-    return messages[-1]["content"].split("SOURCE TEXT:", 1)[1].strip()
+    return messages[1]["content"].split("SOURCE TEXT:", 1)[1].strip()
+
+
+def _log_next_to(test, module):
+    """Point `module`'s raw reply log (../logs next to its file) into a temp dir."""
+    tmp = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, tmp)
+    patcher = mock.patch.object(module, "__file__", os.path.join(tmp, "app", os.path.basename(module.__file__)))
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 class ScriptCheckTests(unittest.TestCase):
@@ -96,19 +107,28 @@ class BookStructureTests(unittest.TestCase):
 
 class ScriptGenerationTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp)
-        # Raw replies are logged to ../logs next to the module file.
-        patcher = mock.patch.object(generate_script, "__file__",
-                                    os.path.join(self.tmp, "app", "generate_script.py"))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        _log_next_to(self, generate_script)
 
     def test_cut_off_reply_is_never_accepted(self):
         client = FakeClient(lambda m: ('[{"speaker": "NARRATOR", "text": "One.", "instruct": "n"}, {"sp', "length"))
         with self.assertRaises(generate_script.ChunkRejected):
             generate_script.process_chunk(client, "m", "One. Two.", 1, 1, max_retries=1)
         self.assertEqual(client.calls, 2)
+
+    def test_retry_gets_the_rejected_reply_and_its_problems(self):
+        seen = []
+
+        def reply(messages):
+            seen.append(messages)
+            texts = ["First sentence is here."] if len(seen) == 1 else ["First sentence is here.",
+                                                                       "Second sentence is there."]
+            return json.dumps(_entries(*texts)), "stop"
+        generate_script.process_chunk(FakeClient(reply), "m", "First sentence is here. Second sentence is there.",
+                                      1, 1, max_retries=1)
+        self.assertEqual(len(seen[0]), 2)
+        self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
+        self.assertIn("First sentence is here.", seen[1][2]["content"])
+        self.assertIn("Second sentence is there.", seen[1][3]["content"])
 
     def test_previous_source_text_is_in_the_prompt(self):
         prompts = []
@@ -176,6 +196,22 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review_script.review_problems(
             original, [{"speaker": "NARRATOR", "text": "Kenneth looked at the valley", "instruct": "n"},
                        {"speaker": "NARRATOR", "text": "and smiled.", "instruct": "n"}]), [])
+
+    def test_retry_gets_the_rejected_reply_and_its_problems(self):
+        _log_next_to(self, review_script)
+        batch = _entries("Люди отвечали: «Ничего, кроме падающих с неба коз».")
+        repeated = batch + [{"speaker": "КЕННЕТ", "text": "Ничего, кроме падающих с неба коз.", "instruct": "n"}]
+        seen = []
+
+        def reply(messages):
+            seen.append(messages)
+            return json.dumps(repeated if len(seen) == 1 else batch, ensure_ascii=False), "stop"
+        with contextlib.redirect_stdout(io.StringIO()):
+            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=1)
+        self.assertEqual(out, batch)
+        self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
+        self.assertIn("КЕННЕТ", seen[1][2]["content"])
+        self.assertIn("repeated, moved or invented", seen[1][3]["content"])
 
 
 class PersonaTests(unittest.TestCase):
@@ -316,6 +352,10 @@ class TTSSettingsTests(unittest.TestCase):
         ])
         self.assertEqual(self._lora_batch(5), [(5, ["c", "aa", "bbb"], ["Loud.", "Soft. Calm.", "Gruff."])])
 
+    def test_only_the_stress_model_gets_the_streaming_layout(self):
+        self.assertFalse(self._engine(russian_clone_engine="qwen_stress")._clone_non_streaming())
+        self.assertTrue(self._engine()._clone_non_streaming())
+
     def test_clip_at_the_token_ceiling_fails(self):
         engine = self._engine(max_new_tokens=256)   # ~20 s of audio
         out = tempfile.mkdtemp()
@@ -339,6 +379,78 @@ class GroupingTests(unittest.TestCase):
         self.assertTrue(all(len(c["text"]) <= project.MAX_CHUNK_CHARS for c in chunks))
         self.assertEqual(" ".join(c["text"] for c in chunks).split(),
                          ("This is a sentence of medium length. " * 30).split())
+
+    def test_split_in_two_prefers_the_sentence_end_nearest_the_middle(self):
+        self.assertEqual(project.split_in_two("One two three. Four five six. Seven eight nine."),
+                         ["One two three. Four five six.", "Seven eight nine."])
+        self.assertEqual(project.split_in_two("one two three four"), ["one two", "three four"])
+        self.assertEqual(project.split_in_two("word"), ["word"])
+
+
+class ClipCheckTests(unittest.TestCase):
+    LINE = ("Между некоторыми до сих пор существует вражда, потому не дайте себя втянуть в любой спор. "
+            "Если дойдет до драки, хватайте всех и волоките к бургомистру. Вопросы?")
+
+    def test_cut_line_fails(self):
+        # Real transcripts of renders of one line (chunk 23 of example1.txt).
+        self.assertFalse(clip_check.ending_heard(
+            self.LINE, "Между некоторыми до сих пор существует вражда. Потому не дайте себя втянуть в любой спор."))
+        self.assertFalse(clip_check.ending_heard(
+            self.LINE, "Если дойдет до драки, хватайте всех и волоките к бургомистру."))   # lost "Вопросы?"
+        self.assertFalse(clip_check.ending_heard(self.LINE, "...втянуть в любой спор. Если дойдет,"))
+
+    def test_complete_line_passes(self):
+        self.assertTrue(clip_check.ending_heard(
+            self.LINE, "втянуть в любой спор, если дойдет до драки. Хватайте всех и волоките к бургомистру. Вопросы?"))
+        self.assertTrue(clip_check.ending_heard(
+            self.LINE, "спор если дойдет до драки хватайте всех и волоките бургомистру вопросы"))
+        self.assertTrue(clip_check.ending_heard("Это около трёх миль от Терандиха.", "это около трех миль от Тирандиха"))
+        self.assertTrue(clip_check.ending_heard("Хорошо́, э́то Тринадцатый полк.", "Хорошо, это Тринадцатый полк. Спасибо."))
+
+    def test_short_lines_are_not_checked(self):
+        self.assertFalse(clip_check.needs_check("Да, господин."))
+        self.assertTrue(clip_check.needs_check("Да, господин лейтенант."))
+
+    def test_review_marks_each_word(self):
+        line, heard = clip_check.compare_words(
+            self.LINE, "т. Если дойдет до драки, хватайте всех и волакити к бургомистру.", "russian")
+        states = dict(zip([w for w, _ in line], [s for _, s in line]))
+        self.assertEqual(states["спор."], "before")          # before the part the transcript covers
+        self.assertEqual(states["драки,"], "same")
+        self.assertEqual(states["волоките"], "similar")      # misheard
+        self.assertEqual(states["Вопросы?"], "missing")      # the cut ending
+        self.assertEqual(heard[0], ["т.", "before"])
+        line, heard = clip_check.compare_words("Их было 5-ти.", "их было пяти и всё", "russian")
+        self.assertEqual(line, [["Их", "same"], ["было", "same"], ["5-ти.", "similar"]])
+        self.assertEqual([s for _, s in heard], ["same", "same", "similar", "extra", "extra"])
+
+    def test_number_tokens_are_suppressed(self):
+        # Whisper writes "в 426-й раз" for a line that spells the number out.
+        class Tokenizer:
+            vocab = {"Ġ426": 1, "-": 2, "й": 3, "Ġраз": 4, "7": 5}
+
+            def get_vocab(self):
+                return self.vocab
+
+            def convert_tokens_to_string(self, tokens):
+                return "".join(tokens).replace("Ġ", " ")
+
+        self.assertEqual(ref_check.digit_token_ids(Tokenizer()), [1, 5])
+
+    def test_digits_in_the_line_match_spelled_numbers(self):
+        # Whisper spells numbers out, so a line written with digits must still pass.
+        self.assertTrue(clip_check.ending_heard(
+            "В этом году луна будет светить в 426-й раз.",
+            "В этом году Луна будет светить в четыреста двадцать шестой раз.", "russian"))
+        self.assertTrue(clip_check.ending_heard(
+            "Их было не больше 5-ти, а потом пришли ещё 12.",
+            "их было не больше пяти а потом пришли еще двенадцать", "russian"))
+        self.assertTrue(clip_check.ending_heard(
+            "The parade passed by on the 21st", "the parade passed by on the twenty-first", "english"))
+        self.assertFalse(clip_check.ending_heard(
+            "В этом году луна будет светить в 426-й раз.", "В этом году Луна будет светить", "russian"))
+        self.assertGreater(ref_check.text_match("Мне 30 лет.", "Мне тридцать лет.", "russian"), 0.95)
+        self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
 
 
 class _Engine:
@@ -434,6 +546,107 @@ class ProjectTests(unittest.TestCase):
         ok, message = self.pm.merge_audio()
         self.assertFalse(ok)
         self.assertIn("3 of 3 lines", message)
+
+
+class _RecordingEngine(_Engine):
+    """_Engine that records the texts and seed of every batch call."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1):
+        self.calls.append(([c["text"] for c in chunks], batch_seed))
+        return super().generate_batch(chunks, voice_config, output_dir, batch_seed)
+
+
+class ClipCheckRenderTests(unittest.TestCase):
+    """Render bookkeeping of clip checks, with a fake speech recognizer."""
+    LINES = ["The first line is fine.", "Second line ends early. It loses this sentence.",
+             "The third line is fine."]
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.cfg = os.path.join(self.root, "config.json")
+        self._config(check_clips=True)
+        env = mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": self.cfg})
+        env.start()
+        self.addCleanup(env.stop)
+        with open(os.path.join(self.root, "annotated_script.json"), "w", encoding="utf-8") as f:
+            json.dump([{"speaker": s, "text": t, "instruct": ""} for s, t in zip("ABC", self.LINES)], f)
+        self.pm = project.ProjectManager(self.root)
+        self.pm.engine = _RecordingEngine()
+        self.bad_checks_left = 0   # checks of line 2 that fail before it passes
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=self._check)
+        self.pm.load_chunks()
+
+    def _config(self, **tts):
+        with open(self.cfg, "w", encoding="utf-8") as f:
+            json.dump({"tts": dict({"mode": "local"}, **tts)}, f)
+
+    def _check(self, path, text, language):
+        if text == self.LINES[1] and self.bad_checks_left:
+            self.bad_checks_left -= 1
+            return False, "Second line ends early."
+        return True, text
+
+    def _render(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.pm.render_with_checks(
+                [0, 1, 2], lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=lambda msg: None)
+
+    def test_line_that_ends_early_is_rendered_again_after_the_others(self):
+        self.bad_checks_left = 2
+        result = self._render()
+        self.assertEqual(result["check_failed"], [])
+        self.assertEqual([texts for texts, _ in self.pm.engine.calls],
+                         [self.LINES, [self.LINES[1]], [self.LINES[1]]])
+        self.assertTrue(all(seed > 0 for _, seed in self.pm.engine.calls[1:]))   # a new seed each retry
+        chunks = self.pm.load_chunks()
+        self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
+        self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
+
+    def test_rerendered_clip_gets_a_new_version(self):
+        self._render()
+        before = self.pm.load_chunks()[0]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch([0], -1, 1)
+        after = self.pm.load_chunks()[0]
+        self.assertEqual(after["audio_path"], before["audio_path"])
+        self.assertNotEqual(after["clip_version"], before["clip_version"])
+
+    def test_line_that_always_ends_early_blocks_export_until_accepted(self):
+        self.bad_checks_left = 99
+        result = self._render()
+        self.assertEqual(result["check_failed"], [1])
+        self.assertEqual(self.pm.engine.calls[-1][0], ["Second line ends early.", "It loses this sentence."])
+        self.assertEqual(len(self.pm.engine.calls), 4)   # first pass + 3 retries, the last in halves
+        self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["ends early"])
+        version = self.pm.load_chunks()[1]["clip_version"]
+        review, error = self.pm.clip_review(1)
+        self.assertIsNone(error)
+        self.assertTrue(review["can_accept"])
+        self.assertEqual([s for _, s in review["line"]], ["same"] * 4 + ["missing"] * 4)
+        chunk, error = self.pm.accept_clip(1)
+        self.assertIsNone(error)
+        self.assertEqual((chunk["status"], chunk["check"]["accepted"]), ("done", True))
+        self.assertEqual(chunk["clip_version"], version)   # same clip: the Editor keeps its player
+        self.assertFalse(self.pm.clip_review(1)[0]["can_accept"])
+        self.assertIsNotNone(self.pm.clip_review(99)[1])
+        self.assertEqual(self.pm.export_plan()[1], [])
+        self.assertIsNotNone(self.pm.accept_clip(0)[1])   # nothing to accept on a line that passed
+
+    def test_existing_clips_are_checked_once(self):
+        self._config(check_clips=False)
+        self._render()
+        self.assertEqual([c.get("check") for c in self.pm.load_chunks()], [None] * 3)
+        self._config(check_clips=True)
+        self.bad_checks_left = 1
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": [1]})
+            self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": []})
+        self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "error", "done"])
 
 
 if __name__ == "__main__":
