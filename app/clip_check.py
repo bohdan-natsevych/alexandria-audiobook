@@ -34,6 +34,13 @@ WHOLE_MIN_COVERAGE = 0.85
 MAX_EXTRA_WORDS = (1.25, 2)
 MIN_CHARS_PER_SECOND = 5.0
 SLACK_SECONDS = 3.0
+# Words heard in one place that are not in the line: Drama 3 loops back to an
+# earlier phrase or speaks a junk word (e.g. before an invented name). A run of
+# REPEAT_RUN_WORDS such words fails the clip; inside the line, so does a single
+# one of at least JUNK_WORD_LETTERS letters (Whisper's own slips are short
+# function words, or a sign-off after the end of the clip).
+REPEAT_RUN_WORDS = 3
+JUNK_WORD_LETTERS = 3
 
 
 def _words(text, language=None):
@@ -85,9 +92,28 @@ def _coverage(exp, got):
     return matched / len(exp)
 
 
+def _inserted_runs(exp, got):
+    """Stretches of heard words that stand for no word of the line:
+    [(unmatched heard words, how many of them are insertions, inside the line)].
+
+    A heard word that fuzzily matches a line word of the same differing stretch
+    is a mishearing; in a stretch where line words are missing too, as many
+    unmatched heard words count as substitutes for them, not as insertions.
+    """
+    runs = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+        if op not in ("insert", "replace"):
+            continue
+        unmatched = [w for w in got[j1:j2] if not any(_ratio(w, e) >= LAST_WORD_MATCH for e in exp[i1:i2])]
+        missing = sum(not any(_ratio(e, w) >= LAST_WORD_MATCH for w in got[j1:j2]) for e in exp[i1:i2])
+        if len(unmatched) > missing:
+            runs.append((unmatched, len(unmatched) - missing, i1 < len(exp)))
+    return runs
+
+
 def whole_line_problem(expected, heard, seconds, language=None):
     """Why a clip of `seconds` whose whole transcript is `heard` does not speak
-    `expected`: "ends early", "misses words", "repeats words", "too long", or ""."""
+    `expected`: "ends early", "misses words", "repeats words", "extra words", "too long", or ""."""
     exp, got = _words(expected, language), _words(heard, language)
     if not exp:
         return ""
@@ -98,6 +124,14 @@ def whole_line_problem(expected, heard, seconds, language=None):
     factor, extra = MAX_EXTRA_WORDS
     if len(got) > factor * len(exp) + extra:
         return "repeats words"
+    runs = _inserted_runs(exp, got)
+    line_words = set(exp)
+    if any(count >= REPEAT_RUN_WORDS and sum(w in line_words for w in words) * 2 >= len(words)
+           for words, count, _ in runs):
+        return "repeats words"
+    if any(inside and (count >= REPEAT_RUN_WORDS or max(map(len, words)) >= JUNK_WORD_LETTERS)
+           for words, count, inside in runs):
+        return "extra words"
     if seconds > len(" ".join(exp)) / MIN_CHARS_PER_SECOND + SLACK_SECONDS:
         return "too long"
     return ""
