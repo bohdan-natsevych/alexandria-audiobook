@@ -1259,11 +1259,11 @@ async def delete_m4b_cover():
     return {"status": "removed"}
 
 def _log_check_failures(failed_ids):
-    """CLAUDE CODE: Report lines that still end early after the clip check retries."""
+    """CLAUDE CODE: Report lines that still fail the clip check after its retries."""
     if failed_ids:
         rows = ", ".join(f"#{i + 1}" for i in failed_ids[:30]) + (" ..." if len(failed_ids) > 30 else "")
         process_state["audio"]["logs"].append(
-            f"Clip check: {len(failed_ids)} line(s) still end early: {rows}. Listen to them in the Editor "
+            f"Clip check: {len(failed_ids)} line(s) still fail the clip check: {rows}. Listen to them in the Editor "
             f"and press Accept if the line is complete, or render them again.")
 
 @app.post("/api/generate_batch")
@@ -1405,7 +1405,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
 @app.post("/api/check_clips")
 async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: BackgroundTasks):
     """CLAUDE CODE: Check rendered, up-to-date clips that were never checked (all lines,
-    or request.indices). Lines that end early become "error"; Render Pending re-renders them."""
+    or request.indices). Lines that fail the check become "error"; Render Pending re-renders them."""
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
@@ -1420,7 +1420,7 @@ async def check_clips_endpoint(request: CheckClipsRequest, background_tasks: Bac
             result = project_manager.check_existing_clips(request.indices, cancel_check=cancel_check)
             process_state["audio"]["logs"].append(
                 f"Clip check complete: {result['checked']} clip(s) checked, "
-                f"{len(result['failed'])} end early")
+                f"{len(result['failed'])} fail the clip check")
             _log_check_failures(result["failed"])
         except Exception as e:
             logger.error(f"Clip check error: {e}")

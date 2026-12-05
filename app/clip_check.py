@@ -1,10 +1,14 @@
-"""CLAUDE CODE: Check that a rendered clip speaks its line to the end.
+"""CLAUDE CODE: Check that a rendered clip speaks its line, to the end.
 
 A TTS model can end a clip before the end of its line (sampling can emit the
 end-of-speech token early, more often on long lines). Whisper transcribes the
 last seconds of each clip on the CPU while the GPU keeps rendering; a line
 whose last words are not heard is marked "error", so the render retries it and
 exports refuse it until it passes or is accepted in the Editor.
+
+Drama 3 clips get the whole-line check instead (whole=True): Whisper hears the
+whole clip, which also catches skipped words, repeated phrases and drawn-out
+sounds or silences that keep the line's ending (whole_line_problem).
 """
 import difflib
 import queue
@@ -23,6 +27,13 @@ LAST_WORD_MATCH = 0.6
 # Whisper sometimes returns only the last phrase of a window, so a clip that
 # fails in the first window is heard again in the second before it fails.
 TAIL_WINDOWS_SECONDS = (20, 12)
+# Whole-line check: share of the line's words that must be heard; most words
+# heard (times the line's words, plus a few Whisper may add); and the slowest
+# speech that is not drawn out (characters per second, plus slack for pauses).
+WHOLE_MIN_COVERAGE = 0.85
+MAX_EXTRA_WORDS = (1.25, 2)
+MIN_CHARS_PER_SECOND = 5.0
+SLACK_SECONDS = 3.0
 
 
 def _words(text, language=None):
@@ -60,6 +71,36 @@ def ending_heard(expected, heard, language=None):
         for start in range(max(1, len(recent) - size + 1)):
             best = max(best, _ratio(target, " ".join(recent[start:start + size])))
     return best >= TAIL_MATCH
+
+
+def _coverage(exp, got):
+    """Share of the words `exp` that are heard in `got` (fuzzy per word, in order)."""
+    matched = 0
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+        if op == "equal":
+            matched += i2 - i1
+        elif op == "replace":
+            matched += sum(_ratio(exp[i1 + k], got[j1 + k]) >= LAST_WORD_MATCH
+                           for k in range(min(i2 - i1, j2 - j1)))
+    return matched / len(exp)
+
+
+def whole_line_problem(expected, heard, seconds, language=None):
+    """Why a clip of `seconds` whose whole transcript is `heard` does not speak
+    `expected`: "ends early", "misses words", "repeats words", "too long", or ""."""
+    exp, got = _words(expected, language), _words(heard, language)
+    if not exp:
+        return ""
+    if not ending_heard(expected, heard, language):
+        return "ends early"
+    if _coverage(exp, got) < WHOLE_MIN_COVERAGE:
+        return "misses words"
+    factor, extra = MAX_EXTRA_WORDS
+    if len(got) > factor * len(exp) + extra:
+        return "repeats words"
+    if seconds > len(" ".join(exp)) / MIN_CHARS_PER_SECOND + SLACK_SECONDS:
+        return "too long"
+    return ""
 
 
 _STATE_ORDER = ("missing", "extra", "similar", "same", "before")
@@ -108,27 +149,35 @@ def compare_words(expected, heard, language=None):
     return per_token(exp_display, exp_owner, exp_state), per_token(got_display, got_owner, got_state)
 
 
-def check_clip(path, text, language):
-    """(ending heard, transcript of the last window heard) for a clip of `text`."""
+def check_clip(path, text, language, whole=False):
+    """(ok, transcript heard, reason it failed or "") for a clip of `text`.
+
+    whole=False hears the clip's last seconds and checks only its ending;
+    whole=True hears the whole clip (whole_line_problem)."""
     import soundfile as sf
 
     seconds = sf.info(path).duration
+    if whole:
+        heard = ref_check.transcribe(path, language=language, last_seconds=None)
+        reason = whole_line_problem(text, heard, seconds, language)
+        return not reason, heard, reason
     heard = ""
     for n, window in enumerate(TAIL_WINDOWS_SECONDS):
         if n and seconds <= window:
             break  # this window would hear the same audio again
         heard = ref_check.transcribe(path, language=language, last_seconds=window)
         if ending_heard(text, heard, language):
-            return True, heard
-    return False, heard
+            return True, heard, ""
+    return False, heard, "ends early"
 
 
 class ClipChecker:
     """Checks submitted clips one at a time on a background thread.
 
-    A job is a dict with "path", "text" and "language" plus any keys the caller
-    needs back; on_result(job, ok, heard, error) receives each result, with
-    error set (and ok None) when the check itself could not run.
+    A job is a dict with "path", "text", "language" and "whole" (see check_clip)
+    plus any keys the caller needs back; on_result(job, ok, heard, error, reason)
+    receives each result, with error set (and ok None) when the check itself
+    could not run.
     """
 
     def __init__(self, on_result, check_fn=check_clip):
@@ -152,11 +201,12 @@ class ClipChecker:
             job = self._queue.get()
             try:
                 try:
-                    ok, heard = self._check_fn(job["path"], job["text"], job["language"])
+                    ok, heard, reason = self._check_fn(job["path"], job["text"], job["language"],
+                                                       job.get("whole", False))
                     error = None
                 except Exception as e:
-                    ok, heard, error = None, "", str(e)
-                self._on_result(job, ok, heard, error)
+                    ok, heard, reason, error = None, "", "", str(e)
+                self._on_result(job, ok, heard, error, reason)
             except Exception as e:
                 print(f"Clip check result could not be saved: {e}")
             finally:

@@ -612,6 +612,47 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
 
 
+    def test_speech_windows_cut_at_a_quiet_point(self):
+        rng = np.random.default_rng(0)
+        audio = rng.uniform(-0.5, 0.5, 16000 * 40).astype(np.float32)
+        audio[16000 * 22:16000 * 22 + 8000] = 0.0
+        windows = ref_check.speech_windows(audio, 16000)
+        self.assertEqual(len(windows), 2)
+        self.assertTrue(22.0 <= windows[0][1] / 16000 <= 22.5)
+        self.assertEqual((windows[0][0], windows[1][0], windows[1][1]), (0, windows[0][1], len(audio)))
+        self.assertEqual(ref_check.speech_windows(audio[:160000], 16000), [(0, 160000)])
+
+    def test_whole_line_problem_reasons(self):
+        first, middle, last = ("Между некоторыми до сих пор существует вражда, потому не дайте себя втянуть в любой спор.",
+                               "Если дойдет до драки, хватайте всех и волоките к бургомистру.", "Вопросы?")
+        self.assertEqual(" ".join((first, middle, last)), self.LINE)
+        problem = clip_check.whole_line_problem
+        self.assertEqual(problem(self.LINE, self.LINE, 14.0, "russian"), "")
+        self.assertEqual(problem(self.LINE, middle + " " + last, 10.0, "russian"), "misses words")
+        self.assertEqual(problem(self.LINE, self.LINE + " " + self.LINE, 28.0, "russian"), "repeats words")
+        self.assertEqual(problem(self.LINE, self.LINE, 60.0, "russian"), "too long")
+        self.assertEqual(problem(self.LINE, first + " " + middle, 13.0, "russian"), "ends early")
+
+    def test_whole_check_hears_the_whole_clip(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        path = os.path.join(out, "clip.wav")
+        sf.write(path, np.zeros(16000 * 14, dtype=np.float32), 16000)
+        with mock.patch.object(ref_check, "transcribe", return_value=self.LINE) as transcribe:
+            self.assertEqual(clip_check.check_clip(path, self.LINE, "russian", whole=True), (True, self.LINE, ""))
+        self.assertEqual(transcribe.call_count, 1)
+        self.assertIsNone(transcribe.call_args.kwargs.get("last_seconds"))
+
+    def test_tail_check_reports_its_reason(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        path = os.path.join(out, "clip.wav")
+        sf.write(path, np.zeros(16000 * 14, dtype=np.float32), 16000)
+        with mock.patch.object(ref_check, "transcribe", return_value="Между некоторыми до сих пор"):
+            self.assertEqual(clip_check.check_clip(path, self.LINE, "russian"),
+                             (False, "Между некоторыми до сих пор", "ends early"))
+
+
 class _Engine:
     """Writes a short tone for every request; drop_last leaves the last batch item unreported."""
     mode = "local"
@@ -746,6 +787,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.pm = project.ProjectManager(self.root)
         self.pm.engine = _RecordingEngine()
         self.bad_checks_left = 0   # checks of line 2 that fail before it passes
+        self.wholes = []           # the `whole` flag of every check
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=self._check)
         self.pm.load_chunks()
 
@@ -753,11 +795,12 @@ class ClipCheckRenderTests(unittest.TestCase):
         with open(self.cfg, "w", encoding="utf-8") as f:
             json.dump({"tts": dict({"mode": "local"}, **tts)}, f)
 
-    def _check(self, path, text, language):
+    def _check(self, path, text, language, whole):
+        self.wholes.append(whole)
         if text == self.LINES[1] and self.bad_checks_left:
             self.bad_checks_left -= 1
-            return False, "Second line ends early."
-        return True, text
+            return False, "Second line ends early.", "ends early"
+        return True, text, ""
 
     def _render(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -804,6 +847,29 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertIsNotNone(self.pm.clip_review(99)[1])
         self.assertEqual(self.pm.export_plan()[1], [])
         self.assertIsNotNone(self.pm.accept_clip(0)[1])   # nothing to accept on a line that passed
+
+    def test_drama3_clips_get_the_whole_line_check(self):
+        self._config(check_clips=True, language="Russian", russian_clone_engine="drama3")
+        self.bad_checks_left = 99
+        self._render()
+        self.assertTrue(self.wholes)
+        self.assertTrue(all(self.wholes))
+        self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["ends early"])
+
+    def test_reason_of_a_failed_check_is_kept(self):
+        def check(path, text, language, whole):
+            return (False, text, "repeats words") if text == self.LINES[1] else (True, text, "")
+
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
+        self._render()
+        self.assertEqual(self.pm.load_chunks()[1]["check"]["reason"], "repeats words")
+        self.assertEqual([why for _, why in self.pm.export_plan()[1]], ["repeats words"])
+
+    def test_drama3_clips_are_not_checked_when_the_switch_is_off(self):
+        self._config(check_clips=False, language="Russian", russian_clone_engine="drama3")
+        self._render()
+        self.assertEqual(self.wholes, [])
+        self.assertTrue(all(c["status"] == "done" for c in self.pm.load_chunks()))
 
     def test_existing_clips_are_checked_once(self):
         self._config(check_clips=False)

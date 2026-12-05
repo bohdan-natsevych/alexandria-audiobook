@@ -221,8 +221,8 @@ class ProjectManager:
 
     # --- Clip checks --------------------------------------------------------
     # CLAUDE CODE: A rendered clip of a line with at least clip_check.MIN_WORDS
-    # words is "checking" until Whisper has heard its ending: then "done", or
-    # "error" with chunk["check"]["ok"] False. chunk["check"] records the result
+    # words is "checking" until Whisper has checked it (its ending, or the whole line with Drama 3): then "done", or
+    # "error" with chunk["check"]["ok"] False and ["reason"]. chunk["check"] records the result
     # for the clip at chunk["check"]["audio"]; "accepted" marks a failed clip the
     # user kept. tts.check_clips (default on) turns the checks off.
 
@@ -241,13 +241,17 @@ class ProjectManager:
 
     def _submit_checks(self, jobs):
         """Queue (uid, audio_path, render_sig, text) clips for the clip check."""
-        language = ref_check.whisper_language(self._load_tts_config().get("language", "English"))
+        tts_cfg = self._load_tts_config()
+        language = ref_check.whisper_language(tts_cfg.get("language", "English"))
+        # CLAUDE CODE: Drama 3's failures (skipped words, repeats, drawn-out
+        # sounds) usually keep the line's ending, so its clips are heard whole.
+        whole = clone_engine_name(tts_cfg) == "drama3"
         for uid, audio_path, render_sig, text in jobs:
             self.clip_checker.submit({"uid": uid, "audio_path": audio_path, "render_sig": render_sig,
-                                      "text": text, "language": language,
+                                      "text": text, "language": language, "whole": whole,
                                       "path": os.path.join(self.root_dir, audio_path)})
 
-    def _apply_check_result(self, job, ok, heard, error):
+    def _apply_check_result(self, job, ok, heard, error, reason=""):
         """Store a check result on its line, unless the line was edited or re-rendered meanwhile."""
         with self._chunks_lock:
             if not os.path.exists(self.chunks_path):
@@ -268,7 +272,8 @@ class ProjectManager:
                 chunk["status"] = "done" if ok else "error"
                 chunk["check"] = {"audio": job["audio_path"], "ok": bool(ok), "heard": heard}
                 if not ok:
-                    print(f"Clip check: {line} ends early; heard '...{heard[-80:]}'")
+                    chunk["check"]["reason"] = reason or "ends early"
+                    print(f"Clip check: {line} {chunk['check']['reason']}; heard '...{heard[-80:]}'")
             atomic_json_write(chunks, self.chunks_path)
 
     def _release_unchecked(self, jobs):
@@ -330,7 +335,7 @@ class ProjectManager:
     def check_existing_clips(self, indices=None, cancel_check=None):
         """Check up-to-date clips that have no check result yet (all, or those of `indices`).
 
-        Lines whose ending is not heard become "error"; Render Pending re-renders
+        Lines that fail the check become "error"; Render Pending re-renders
         them. Returns {"checked": count, "failed": [row ids]}.
         """
         self.refresh_stale()
@@ -723,7 +728,7 @@ class ProjectManager:
         for chunk in spoken:
             path = chunk.get("audio_path")
             if check_failed(chunk):
-                problems.append((chunk, "ends early"))
+                problems.append((chunk, chunk["check"].get("reason") or "ends early"))
             elif chunk.get("status") == "checking":
                 problems.append((chunk, "not checked yet"))
             elif chunk.get("status") != "done":
@@ -1331,7 +1336,7 @@ class ProjectManager:
             if not failed or n > passes or (cancel_check and cancel_check()):
                 break
             halves = n == passes
-            log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) end early"
+            log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) fail the clip check"
                 + (", rendering each as two halves" if halves else ""))
             self.generate_chunks_batch(failed, random.randrange(1, 2 ** 31), batch_size, progress_callback,
                                        cancel_check=cancel_check, split_halves=halves)

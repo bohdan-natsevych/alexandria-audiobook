@@ -242,12 +242,12 @@
                                     <input class="form-check-input" type="checkbox" id="check-clips" checked>
                                     <label class="form-check-label" for="check-clips">Whisper check</label>
                                 </div>
-                                <div class="form-text">Speech recognition (CPU) checks that each rendered line is spoken to its end.</div>
+                                <div class="form-text">On by default. Speech recognition (CPU) checks that each rendered line is spoken to its end; with Drama 3 it checks the whole line (missing, repeated or drawn-out words, early end). Off renders faster and nothing is re-rendered.</div>
                             </div>
                             <div class="col-md-2">
                                 <label class="form-label">Check Retry Passes</label>
                                 <input type="number" class="form-control" id="check-retry-passes" value="3" min="0" max="10" step="1">
-                                <div class="form-text">Times lines that end early are re-rendered after the others; the last time in two halves.</div>
+                                <div class="form-text">Times lines that fail the check are re-rendered after the others; the last time in two halves.</div>
                             </div>
                         </div>
                         <div class="row mb-3">
@@ -979,7 +979,7 @@
                             <td class="text-center text-muted" style="font-size:0.7rem;">Re-render everything from scratch</td>
                             <td></td>
                             <td></td>
-                            <td class="text-center text-muted" style="font-size:0.7rem;">Find rendered lines that end early</td>
+                            <td class="text-center text-muted" style="font-size:0.7rem;">Find rendered lines that fail the clip check</td>
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Combine all chunks into final audiobook</td>
                         </tr>
@@ -2045,7 +2045,7 @@
             const check = chunk.check || {};
             const reviewBtn = `<button class="btn btn-outline-secondary btn-sm mt-1 py-0" onclick="reviewClip(${chunk.id})" title="Compare the line with what was heard">Review</button>`;
             if (chunk.status === 'error' && check.ok === false) {
-                html += `<div class="small text-danger mt-1">ends early</div>` + reviewBtn;
+                html += `<div class="small text-danger mt-1">${escapeHtml(check.reason || 'ends early')}</div>` + reviewBtn;
             } else if (chunk.status === 'done' && check.accepted) {
                 html += `<div class="small text-muted mt-1">accepted</div>` + reviewBtn;
             }
@@ -2601,7 +2601,7 @@
                         clearInterval(poll);
                         btn.disabled = false;
                         const summary = (status.logs || []).filter(l => l.startsWith('Clip check')).join(' ');
-                        showToast(summary || 'Clip check finished', summary.includes('end early:') ? 'warning' : 'info');
+                        showToast(summary || 'Clip check finished', summary.includes('fail the clip check:') ? 'warning' : 'info');
                     }
                 } catch (e) {
                     console.error('Clip check poll error', e);

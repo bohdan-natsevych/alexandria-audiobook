@@ -58,9 +58,34 @@ def whisper_language(tts_language):
     return None if lang in ("", "auto") else lang
 
 
+# CLAUDE CODE: Whisper hears at most 30 s at a time, so a longer clip is heard in
+# windows cut at the quietest 50 ms frame (a pause between words) of each span.
+_WINDOW_FRAME_SECONDS = 0.05
+
+
+def speech_windows(audio, sr, max_seconds=28.0, min_seconds=18.0):
+    """Sample ranges [(start, end), ...] that cover `audio`, each at most max_seconds
+    long; every cut is at the quietest frame between min_seconds and max_seconds
+    after the previous cut."""
+    import numpy as np
+
+    n, start, windows = len(audio), 0, []
+    frame = max(1, int(_WINDOW_FRAME_SECONDS * sr))
+    while n - start > int(max_seconds * sr):
+        lo, hi = start + int(min_seconds * sr), start + int(max_seconds * sr)
+        frames = audio[lo:hi - (hi - lo) % frame].reshape(-1, frame)
+        quietest = int(np.argmin(np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))))
+        cut = lo + quietest * frame + frame // 2
+        windows.append((start, cut))
+        start = cut
+    windows.append((start, n))
+    return windows
+
+
 def transcribe(wav_path, language=None, last_seconds=None):
-    """What Whisper hears in the clip. Whisper hears at most 30 s; last_seconds
-    limits it to the end of the clip. Numbers come out spelled as words."""
+    """What Whisper hears in the clip: the whole clip (heard in windows, see
+    speech_windows), or only its last `last_seconds`. Numbers come out spelled
+    as words."""
     import soundfile as sf
     import torch
     import torchaudio
@@ -72,14 +97,17 @@ def transcribe(wav_path, language=None, last_seconds=None):
     if last_seconds:
         audio = audio[-int(last_seconds * sr):]
     rate = processor.feature_extractor.sampling_rate
-    waveform = torch.from_numpy(audio.copy())
-    if sr != rate:
-        waveform = torchaudio.functional.resample(waveform, sr, rate)
-    features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
-    with torch.inference_mode():
-        ids = model.generate(features.to(ASR_DEVICE), language=language, task="transcribe",
-                             suppress_tokens=suppress)
-    return processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
+    texts = []
+    for start, end in speech_windows(audio, sr):
+        waveform = torch.from_numpy(audio[start:end].copy())
+        if sr != rate:
+            waveform = torchaudio.functional.resample(waveform, sr, rate)
+        features = processor(waveform.numpy(), sampling_rate=rate, return_tensors="pt").input_features
+        with torch.inference_mode():
+            ids = model.generate(features.to(ASR_DEVICE), language=language, task="transcribe",
+                                 suppress_tokens=suppress)
+        texts.append(processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
+    return " ".join(t for t in texts if t)
 
 
 # CLAUDE CODE: Whisper spells numbers out (see digit_token_ids), so digits in the
