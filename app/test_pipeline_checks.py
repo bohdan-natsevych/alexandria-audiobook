@@ -248,21 +248,31 @@ class PersonaTests(unittest.TestCase):
 
 
     def test_pick_ref_text_prefers_one_long_line(self):
-        self.assertEqual(generate_personas.pick_ref_text(["Да.", "ж" * 50, "з" * 120]), "з" * 120)
+        long_line = "з" * generate_personas.REF_TEXT_MIN_CHARS
+        self.assertEqual(generate_personas.pick_ref_text(["Да.", "ж" * 50, long_line]), long_line)
+
+    def test_pick_ref_text_skips_lines_far_under_30_seconds(self):
+        # About 12 characters per second: 150 is ~12 s, 300 is ~25 s.
+        self.assertEqual(generate_personas.pick_ref_text(["ж" * 150, "з" * 300]), "з" * 300)
 
     def test_pick_ref_text_joins_neighbouring_lines(self):
-        self.assertEqual(generate_personas.pick_ref_text(["а" * 60, "б" * 60, "в" * 60]), "а" * 60 + " " + "б" * 60)
+        half = generate_personas.REF_TEXT_MIN_CHARS // 2 + 1
+        lines = ["а" * half, "б" * half, "в" * half]
+        self.assertEqual(generate_personas.pick_ref_text(lines), lines[0] + " " + lines[1])
 
     def test_pick_ref_text_uses_all_a_quiet_speaker_has(self):
         lines = ["А если снова начнется?", "Мы пойдем туда завтра утром.", "Нет."]
         self.assertEqual(generate_personas.pick_ref_text(lines), " ".join(lines))
 
     def test_pick_ref_text_of_only_overlong_lines_is_the_first(self):
-        self.assertEqual(generate_personas.pick_ref_text(["д" * 300, "е" * 250]), "д" * 300)
+        too_long = generate_personas.REF_TEXT_MAX_CHARS
+        self.assertEqual(generate_personas.pick_ref_text(["д" * (too_long + 80), "е" * (too_long + 30)]),
+                         "д" * (too_long + 80))
         self.assertEqual(generate_personas.pick_ref_text([]), "")
 
     def test_ref_text_may_span_two_lines(self):
-        a, b = "а" * 60 + ".", "б" * 60 + "."
+        half = generate_personas.REF_TEXT_MIN_CHARS // 2
+        a, b = "а" * half + ".", "б" * half + "."
         self.assertEqual(generate_personas._checked_ref_text(a + " " + b, [a, b, "Нет."]), a + " " + b)
 
 

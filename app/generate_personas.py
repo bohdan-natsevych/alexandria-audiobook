@@ -274,11 +274,12 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
 
 
 # CLAUDE CODE: Fish Audio recommends 10-30 s of reference audio for Drama 3, and
-# VoiceDesign reads Russian at roughly 10-11 characters per second, so this keeps
-# a reference clip at about 10-20 s. Shorter clips (a name, a one-word reply)
-# carry too little of the voice to clone it well.
-REF_TEXT_MIN_CHARS = 100
-REF_TEXT_MAX_CHARS = 220
+# the longer the clip, the more of the voice it carries. VoiceDesign reads
+# Russian at about 12 characters per second (9-18 measured), so this aims a
+# reference clip at about 22-28 s; a take over Drama 3's 30 s limit is redone
+# with a shorter text (_design_reference).
+REF_TEXT_MIN_CHARS = 260
+REF_TEXT_MAX_CHARS = 340
 
 
 def pick_ref_text(lines):
@@ -638,7 +639,7 @@ REF_MATCH_GOOD = 0.97
 # would carry into every line it reads.
 REF_MATCH_MIN = 0.8
 # Clip length preferred among takes that match their text equally well.
-REF_TARGET_SECONDS = 15.0
+REF_TARGET_SECONDS = 30.0
 
 
 def _design_reference(engine, description, ref_text, takes=1, language=None):
