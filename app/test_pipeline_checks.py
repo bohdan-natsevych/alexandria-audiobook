@@ -401,9 +401,9 @@ class TTSSettingsTests(unittest.TestCase):
 
     def test_clone_instruct_modes(self):
         voice = {"character_style": "Male, low."}
-        self.assertEqual(self._engine()._clone_instructs(["Angry."], voice), (["Angry."], "Male, low."))
-        self.assertEqual(self._engine(clone_instruct_mode="line_only")._clone_instructs(["Angry."], voice),
-                         (["Angry."], ""))
+        self.assertEqual(self._engine(clone_instruct_mode="line_and_traits")._clone_instructs(["Angry."], voice),
+                         (["Angry."], "Male, low."))
+        self.assertEqual(self._engine()._clone_instructs(["Angry."], voice), (["Angry."], ""))
         self.assertEqual(self._engine(clone_instruct_mode="reference_only")._clone_instructs(["Angry."], voice),
                          ([""], ""))
 
@@ -412,7 +412,61 @@ class TTSSettingsTests(unittest.TestCase):
         with mock.patch.object(ru_stress, "prepare", lambda text: text + "́"):
             self.assertEqual(engine._clone_tts_text("Да"), "Да́")
         self.assertEqual(self._engine()._clone_tts_text("Да"), "Да")
-        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "Russian"}), "qwen_stress")
+        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "Russian",
+                                                "russian_clone_engine": "qwen_stress"}), "qwen_stress")
+
+    def test_drama3_is_the_default_russian_clone_engine(self):
+        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "Russian"}), "drama3")
+        self.assertEqual(tts.clone_engine_name({"mode": "external", "language": "Russian"}), "drama3")
+        self.assertEqual(tts.clone_engine_name({"mode": "local", "language": "English"}), "qwen")
+
+    def _drama3_engine(self, fail_on=None, **tts_cfg):
+        """Drama 3 engine with a fake client; returns (engine, fake, voices, ref path, output dir)."""
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        ref = os.path.join(out, "ref.wav")
+        sf.write(ref, np.zeros(2400, dtype=np.float32), 24000)
+        voices = {"A": {"type": "clone", "ref_audio": ref, "ref_text": "Ref.",
+                        "character_style": "Male, low.", "seed": 3}}
+
+        class FakeClient:
+            calls = []
+
+            def synthesize(self, tts_input, ref_audio_path, ref_text, seed, output_path):
+                if fail_on is not None and tts_input.endswith(fail_on):
+                    raise drama3_tts.Drama3Error("Drama 3 server returned HTTP 500: boom")
+                self.calls.append((tts_input, ref_audio_path, ref_text, seed))
+                sf.write(output_path, np.zeros(2400, dtype=np.float32), 24000)
+
+        engine = self._engine(russian_clone_engine="drama3", **tts_cfg)
+        engine._drama3 = FakeClient()
+        return engine, engine._drama3, voices, ref, out
+
+    def test_drama3_clone_line_gets_its_direction(self):
+        engine, fake, voices, ref, out = self._drama3_engine()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(engine.generate_voice("Да.", "Sad.", "A", voices, os.path.join(out, "a.wav")))
+        self.assertEqual(fake.calls[-1], ("[sad] Да.", ref, "Ref.", 3))
+
+    def test_drama3_instruct_modes(self):
+        for mode, expected in (("line_and_traits", "[sad; male, low] Да."), ("reference_only", "Да.")):
+            engine, fake, voices, ref, out = self._drama3_engine(clone_instruct_mode=mode)
+            with contextlib.redirect_stdout(io.StringIO()):
+                engine.generate_voice("Да.", "Sad.", "A", voices, os.path.join(out, "a.wav"))
+            self.assertEqual(fake.calls[-1][0], expected)
+
+    def test_drama3_batch_reports_every_chunk(self):
+        engine, fake, voices, ref, out = self._drama3_engine(fail_on="Два.")
+        chunks = [{"index": i, "speaker": "A", "text": t, "instruct": ""} for i, t in enumerate(["Раз.", "Два.", "Три."])]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = engine.generate_batch(chunks, voices, out, batch_seed=-1)
+        self.assertEqual(result["completed"], [0, 2])
+        self.assertEqual([i for i, _ in result["failed"]], [1])
+        self.assertTrue(os.path.exists(os.path.join(out, "temp_batch_2.wav")))
+        self.assertEqual([seed for *_, seed in fake.calls], [3, 3])   # the voice's own seed
+
+    def test_drama3_reference_limit(self):
+        self.assertEqual(self._engine(russian_clone_engine="drama3").max_clone_ref_seconds(), 30.0)
 
     def _lora_batch(self, batch_seed):
         """Run _local_batch_lora on a fake model; returns [(seed, texts, instructs)] per generate call."""
@@ -632,6 +686,15 @@ class ProjectTests(unittest.TestCase):
             after = [self.pm.render_signature(c, voices, tts_cfg) for c in (chunk_a, chunk_b)]
         self.assertNotEqual(before[0], after[0])
         self.assertEqual(before[1], after[1])
+
+    def test_drama3_settings_change_the_render_signature(self):
+        voices = {"A": {"type": "clone", "ref_audio": "x.wav", "ref_text": "Ref."}}
+        chunk = {"speaker": "A", "text": "Да.", "instruct": "Sad."}
+        base = {"mode": "local", "language": "Russian", "russian_clone_engine": "drama3"}
+        signature = self.pm.render_signature(chunk, voices, base)
+        self.assertNotEqual(signature, self.pm.render_signature(
+            chunk, voices, dict(base, clone_instruct_mode="reference_only")))
+        self.assertNotEqual(signature, self.pm.render_signature(chunk, voices, dict(base, drama3_model="other")))
 
     def test_unreported_batch_item_is_a_failure_not_a_cancel(self):
         self.pm.load_chunks()

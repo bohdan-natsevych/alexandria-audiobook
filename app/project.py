@@ -14,11 +14,13 @@ import tempfile
 import numpy as np
 import soundfile as sf
 import clip_check
+import drama3_tts
 import ref_check
 from utils import atomic_json_write
 from book_structure import HEADING, SCENE_BREAK
 from tts import (
     TTSEngine,
+    DEFAULT_CLONE_INSTRUCT_MODE,
     clone_engine_name,
     sanitize_filename,
     DEFAULT_PAUSE_MS,
@@ -567,8 +569,10 @@ class ProjectManager:
         engine = {"mode": tts_cfg.get("mode", "external"), "language": tts_cfg.get("language", "English")}
         if voice_type == "clone":
             engine["clone_engine"] = clone_engine_name(tts_cfg)
-            if engine["clone_engine"] in ("qwen", "qwen_stress"):
-                engine["clone_instruct_mode"] = tts_cfg.get("clone_instruct_mode", "line_and_traits")
+            if engine["clone_engine"] in ("qwen", "qwen_stress", "drama3"):
+                engine["clone_instruct_mode"] = tts_cfg.get("clone_instruct_mode", DEFAULT_CLONE_INSTRUCT_MODE)
+            if engine["clone_engine"] == "drama3":
+                engine["drama3_model"] = tts_cfg.get("drama3_model", drama3_tts.DEFAULT_MODEL)
             if engine["clone_engine"] == "qwen_stress":
                 # The model reads a stress-marked copy of the text; approved
                 # pronunciations of this line's words change that copy.

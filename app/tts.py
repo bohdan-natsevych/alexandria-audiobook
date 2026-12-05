@@ -6,6 +6,8 @@ import shutil
 import numpy as np
 import soundfile as sf
 
+import drama3_tts
+
 DEFAULT_PAUSE_MS = 500  # Pause between different speakers
 SAME_SPEAKER_PAUSE_MS = 250  # Shorter pause for same speaker continuing
 
@@ -25,13 +27,16 @@ QWEN_BASE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 def clone_engine_name(tts_config):
     """Engine that renders clone voices for this TTS config:
-    "espeech", "qwen_stress", "qwen" or "external".
+    "drama3", "espeech", "qwen_stress", "qwen" or "external".
 
-    Russian clone voices use local ESpeech, or the Qwen Russian Stress model
-    with RUAccent stress marks, or plain Qwen Base, per tts.russian_clone_engine.
+    Russian clone voices use Fish Audio Drama 3 on the audio.cpp server (default),
+    local ESpeech, the Qwen Russian Stress model with RUAccent stress marks, or
+    plain Qwen Base, per tts.russian_clone_engine.
     """
     language = str(tts_config.get("language", "English") or "").strip().lower()
-    choice = str(tts_config.get("russian_clone_engine", "qwen_stress")).strip().lower()
+    choice = str(tts_config.get("russian_clone_engine", "drama3")).strip().lower()
+    if language == "russian" and choice == "drama3":
+        return "drama3"
     if language == "russian" and choice == "espeech":
         return "espeech"
     if tts_config.get("mode", "external") != "local":
@@ -45,11 +50,12 @@ def clone_engine_name(tts_config):
 CODEC_TOKENS_PER_SECOND = 12.5
 CUT_OFF_SHARE = 0.98
 
-# How local Qwen clone voices use instructs (tts.clone_instruct_mode):
+# How local Qwen and Drama 3 clone voices use instructs (tts.clone_instruct_mode):
 #   line_and_traits - the line's instruct plus the voice's character_style
 #   line_only       - only the line's instruct
 #   reference_only  - no instruct; the voice comes from the reference clip alone
 CLONE_INSTRUCT_MODES = ("line_and_traits", "line_only", "reference_only")
+DEFAULT_CLONE_INSTRUCT_MODE = "line_only"
 
 
 def effective_seed(batch_seed, voice_data):
@@ -67,12 +73,15 @@ class TTSEngine:
       - "local": Loads Qwen3TTSModel directly. No external server needed.
       - "external": Connects via Gradio client to a running TTS server.
 
-    When language is Russian and tts.russian_clone_engine is "qwen_stress" (the
-    default), clone voices use the Qwen Russian Stress fine-tune of Base and read
-    a copy of each line with RUAccent stress marks (ru_stress.py). With "espeech"
-    they use local ESpeech, which ignores instruct; with "qwen" they use the Qwen
-    Base model like other languages. Local Qwen clones
-    receive each line's instruct (see clone_instruct_mode).
+    When language is Russian and tts.russian_clone_engine is "drama3" (the
+    default), clone voices are rendered by Fish Audio Drama 3 on the audio.cpp
+    server (drama3_tts.py), one request at a time, reading plain text with the
+    line's instruct as a leading "[direction]". With "qwen_stress" they use the
+    Qwen Russian Stress fine-tune of Base and read a copy of each line with
+    RUAccent stress marks (ru_stress.py). With "espeech" they use local ESpeech,
+    which ignores instruct; with "qwen" they use the Qwen Base model like other
+    languages. Local Qwen clones receive each line's instruct (see
+    clone_instruct_mode).
 
     Models and clients are lazily initialized on first use.
     """
@@ -86,8 +95,8 @@ class TTSEngine:
 
         # Language setting (passed to Qwen3-TTS)
         self._language = tts_config.get("language", "English")
-        self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "qwen_stress")).strip().lower()
-        self._clone_instruct_mode = str(tts_config.get("clone_instruct_mode", "line_and_traits"))
+        self._russian_clone_engine = str(tts_config.get("russian_clone_engine", "drama3")).strip().lower()
+        self._clone_instruct_mode = str(tts_config.get("clone_instruct_mode", DEFAULT_CLONE_INSTRUCT_MODE))
         if self._clone_instruct_mode not in CLONE_INSTRUCT_MODES:
             raise ValueError(f"tts.clone_instruct_mode must be one of {', '.join(CLONE_INSTRUCT_MODES)}")
         # Ceiling on generated codec tokens per line (local Qwen custom, clone and LoRA voices).
@@ -119,6 +128,10 @@ class TTSEngine:
 
         # CURSOR: ESpeech used for Russian clone voices; lazy-loaded on first use
         self._espeech_engine = None
+        # CLAUDE CODE: Drama 3 server client; created on first use
+        self._drama3_url = tts_config.get("drama3_url") or drama3_tts.DEFAULT_URL
+        self._drama3_model = tts_config.get("drama3_model") or drama3_tts.DEFAULT_MODEL
+        self._drama3 = None
 
     @property
     def mode(self):
@@ -159,7 +172,14 @@ class TTSEngine:
         if self._prefer_espeech_clone():
             from utils import ESPEECH_MAX_REF_SECONDS
             return ESPEECH_MAX_REF_SECONDS
+        if self._clone_engine() == "drama3":
+            return drama3_tts.MAX_REF_SECONDS
         return None
+
+    def _drama3_client(self):
+        if self._drama3 is None:
+            self._drama3 = drama3_tts.Drama3Client(self._drama3_url, self._drama3_model)
+        return self._drama3
 
     def _get_espeech(self):
         if self._espeech_engine is None:
@@ -843,9 +863,11 @@ class TTSEngine:
     def generate_clone_voice(self, text, speaker, voice_config, output_path, instruct_text=""):
         """Generate audio using voice cloning. Returns True on success.
 
-        instruct_text is used only by local Qwen clones; ESpeech and the
-        external server ignore it.
+        instruct_text is used only by local Qwen and Drama 3 clones; ESpeech
+        and the external server ignore it.
         """
+        if self._clone_engine() == "drama3":
+            return self._drama3_generate_clone(text, speaker, voice_config, output_path, instruct_text)
         # CURSOR: Prefer ESpeech for Russian clones; fall back to Qwen otherwise
         if self._prefer_espeech_clone():
             return self._espeech_generate_clone(text, speaker, voice_config, output_path)
@@ -853,6 +875,43 @@ class TTSEngine:
             return self._local_generate_clone(text, speaker, voice_config, output_path, instruct_text)
         else:
             return self._external_generate_clone(text, speaker, voice_config, output_path)
+
+    def _drama3_generate_clone(self, text, speaker, voice_config, output_path, instruct_text="", seed=-1):
+        """Render one clone line with Drama 3. seed >= 0 overrides the voice's seed.
+        Returns True on success; a server error is printed and returns False."""
+        import time
+        try:
+            voice_data = voice_config.get(speaker) or {}
+            ref_audio_path, ref_text = self._resolve_clone_refs(speaker, voice_config)
+            instructs, style = self._clone_instructs([instruct_text or ""], voice_data)
+            tts_input = drama3_tts.compose_input(text, instructs[0], style)
+            seed = drama3_tts.resolve_seed(seed if seed is not None and seed >= 0
+                                           else effective_seed(-1, voice_data))
+            t_start = time.time()
+            self._drama3_client().synthesize(tts_input, ref_audio_path, ref_text, seed, output_path)
+            gen_time = time.time() - t_start
+            audio_seconds = sf.info(output_path).duration
+            print(f"TTS [Drama 3] '{speaker}' seed={seed}: {audio_seconds:.1f}s audio in {gen_time:.1f}s")
+            return True
+        except (drama3_tts.Drama3Error, ValueError, FileNotFoundError) as e:
+            print(f"Error generating Drama 3 clone for '{speaker}': {e}")
+            return False
+
+    def _drama3_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1):
+        """Render clone chunks one by one with Drama 3, in the order given."""
+        results = {"completed": [], "failed": []}
+        print(f"Batch [Drama 3]: {len(chunks)} clone chunks, one at a time")
+        for chunk in chunks:
+            idx = chunk["index"]
+            voice_data = voice_config.get(chunk.get("speaker")) or {}
+            seed = drama3_tts.resolve_seed(effective_seed(batch_seed, voice_data))
+            output_path = os.path.join(output_dir, f"temp_batch_{idx}.wav")
+            if self._drama3_generate_clone(chunk["text"], chunk["speaker"], voice_config, output_path,
+                                           chunk.get("instruct", ""), seed):
+                results["completed"].append(idx)
+            else:
+                results["failed"].append((idx, "Drama 3 render failed (see the log)"))
+        return results
 
     def _espeech_generate_clone(self, text, speaker, voice_config, output_path):
         """Generate clone audio via local ESpeech (Russian)."""
@@ -1166,7 +1225,9 @@ class TTSEngine:
 
         # Process clone voice chunks (batched by speaker in local mode)
         if clone_chunks:
-            if self._prefer_espeech_clone():
+            if self._clone_engine() == "drama3":
+                batch_results = self._drama3_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
+            elif self._prefer_espeech_clone():
                 batch_results = self._espeech_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
             elif self._mode == "local":
                 batch_results = self._local_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
