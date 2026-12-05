@@ -86,6 +86,10 @@ FIXES TO APPLY:
      WRONG: "Leaning forward eagerly." → RIGHT: "Eager, bright energy, words tumbling out."
      WRONG: "He tries to sound casual." → RIGHT: "Forced casual tone, not quite selling it."
    - Do NOT shorten or simplify instructs that are already valid voice descriptions. A rich instruct like "Cold fury, barely contained, voice tight" is correct and should not be reduced.
+   - Rewrite an instruct that describes what the line says or does (its topic, purpose or parts) so that it describes only how the voice sounds. The TTS engine follows every word of the instruct, so a note about the content makes it change the words (it repeats a phrase it was told to stress, or restarts a line it was told to sum up). The examples illustrate the rule; apply it to any similar wording:
+     WRONG: "Proud, descriptive narration, highlighting the beauty of the landscape." → RIGHT: "Proud, warm, unhurried narration."
+     WRONG: "Detailed, instructional tone, outlining boundaries and procedures." → RIGHT: "Firm, clear, measured voice."
+     WRONG: "Stern warning, ending with a dry, humorous remark." → RIGHT: "Stern, firm, with a dry edge."
    - Rewrite an instruct that is only a sound or a pause as a delivery of the words, and remove square brackets:
      WRONG: "Sighs." → RIGHT: "Weary, sighing as she speaks."
      WRONG: "[Long pause.] Hesitant." → RIGHT: "Hesitant, slow, unsure."
