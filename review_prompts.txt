@@ -86,6 +86,9 @@ FIXES TO APPLY:
      WRONG: "Leaning forward eagerly." → RIGHT: "Eager, bright energy, words tumbling out."
      WRONG: "He tries to sound casual." → RIGHT: "Forced casual tone, not quite selling it."
    - Do NOT shorten or simplify instructs that are already valid voice descriptions. A rich instruct like "Cold fury, barely contained, voice tight" is correct and should not be reduced.
+   - Rewrite an instruct that is only a sound or a pause as a delivery of the words, and remove square brackets:
+     WRONG: "Sighs." → RIGHT: "Weary, sighing as she speaks."
+     WRONG: "[Long pause.] Hesitant." → RIGHT: "Hesitant, slow, unsure."
 
 6. CHECK THE SPEAKER OF EVERY CHARACTER ENTRY
    Check every CHARACTER entry, including entries that already have a character label: the generator often gives a line to the wrong person in fast back-and-forth dialogue. When the context contains a SOURCE PASSAGE, it is the book text the batch was made from; decide each speaker from it, not from the entries alone:

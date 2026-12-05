@@ -273,25 +273,37 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
     return {}
 
 
-# CLAUDE CODE: VoiceDesign reads Russian at roughly 10-11 characters per second,
-# so this keeps a reference clip near 10 s, under the ESpeech 12 s limit.
-REF_TEXT_MAX_CHARS = 100
-# Shorter clips (a name, a one-word reply) carry too little of the voice to clone it well.
-REF_TEXT_MIN_CHARS = 40
+# CLAUDE CODE: Fish Audio recommends 10-30 s of reference audio for Drama 3, and
+# VoiceDesign reads Russian at roughly 10-11 characters per second, so this keeps
+# a reference clip at about 10-20 s. Shorter clips (a name, a one-word reply)
+# carry too little of the voice to clone it well.
+REF_TEXT_MIN_CHARS = 100
+REF_TEXT_MAX_CHARS = 220
 
 
 def pick_ref_text(lines):
-    """The first line of REF_TEXT_MIN_CHARS..REF_TEXT_MAX_CHARS characters,
-    else the first line of at least 12 characters, else the first non-empty one.
-    A longer line is cut down later by _design_reference."""
+    """Reference text from a speaker's lines, in order of preference: the first
+    line of REF_TEXT_MIN_CHARS..REF_TEXT_MAX_CHARS characters; the first run of
+    neighbouring lines (joined with spaces) that reaches REF_TEXT_MIN_CHARS
+    without passing REF_TEXT_MAX_CHARS; the longest run within REF_TEXT_MAX_CHARS;
+    the first line. A longer text is cut down later by _design_reference."""
     cleaned = [" ".join(str(ln).split()) for ln in lines if ln and str(ln).strip()]
     for ln in cleaned:
         if REF_TEXT_MIN_CHARS <= len(ln) <= REF_TEXT_MAX_CHARS:
             return ln
-    for ln in cleaned:
-        if len(ln) >= 12:
-            return ln
-    return cleaned[0] if cleaned else ""
+    longest = ""
+    for start in range(len(cleaned)):
+        run = ""
+        for ln in cleaned[start:]:
+            joined = f"{run} {ln}".strip()
+            if len(joined) > REF_TEXT_MAX_CHARS:
+                break
+            run = joined
+            if len(run) >= REF_TEXT_MIN_CHARS:
+                return run
+        if len(run) > len(longest):
+            longest = run
+    return longest or (cleaned[0] if cleaned else "")
 
 
 def _checked_ref_text(ref_text, lines):
@@ -626,7 +638,7 @@ REF_MATCH_GOOD = 0.97
 # would carry into every line it reads.
 REF_MATCH_MIN = 0.8
 # Clip length preferred among takes that match their text equally well.
-REF_TARGET_SECONDS = 8.0
+REF_TARGET_SECONDS = 15.0
 
 
 def _design_reference(engine, description, ref_text, takes=1, language=None):

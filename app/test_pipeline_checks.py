@@ -247,6 +247,25 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("fearful", voice_config["ANNA"]["description"])
 
 
+    def test_pick_ref_text_prefers_one_long_line(self):
+        self.assertEqual(generate_personas.pick_ref_text(["Да.", "ж" * 50, "з" * 120]), "з" * 120)
+
+    def test_pick_ref_text_joins_neighbouring_lines(self):
+        self.assertEqual(generate_personas.pick_ref_text(["а" * 60, "б" * 60, "в" * 60]), "а" * 60 + " " + "б" * 60)
+
+    def test_pick_ref_text_uses_all_a_quiet_speaker_has(self):
+        lines = ["А если снова начнется?", "Мы пойдем туда завтра утром.", "Нет."]
+        self.assertEqual(generate_personas.pick_ref_text(lines), " ".join(lines))
+
+    def test_pick_ref_text_of_only_overlong_lines_is_the_first(self):
+        self.assertEqual(generate_personas.pick_ref_text(["д" * 300, "е" * 250]), "д" * 300)
+        self.assertEqual(generate_personas.pick_ref_text([]), "")
+
+    def test_ref_text_may_span_two_lines(self):
+        a, b = "а" * 60 + ".", "б" * 60 + "."
+        self.assertEqual(generate_personas._checked_ref_text(a + " " + b, [a, b, "Нет."]), a + " " + b)
+
+
 class RuStressTests(unittest.TestCase):
     """ru_stress.prepare with a fake RUAccent (marks "+" before the stressed vowel)."""
 

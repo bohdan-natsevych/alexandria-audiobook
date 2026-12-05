@@ -57,12 +57,16 @@ RULES:
    - Non-human characters: describe through NARRATOR, no speaking lines.
 
 7. INSTRUCT GUIDELINES:
-   Layer up to three dimensions — EMOTIONAL TONE (furious, fearful, triumphant), DELIVERY (whispered, clipped, measured), VOCAL QUALITY (voice cracking, gravelly, breathy). Not every line needs all three.
+   The TTS engine performs each "instruct" as a director's note for its line (it reads "[instruct] text").
+   Layer up to three dimensions — EMOTIONAL TONE (furious, fearful, triumphant), DELIVERY (whispered, shouted, clipped, measured, through tears, laughing while speaking), VOCAL QUALITY (voice cracking, gravelly, breathy). Not every line needs all three.
    - NARRATOR default: "Neutral, even narration." Shift only at scene-level tone changes and hold across consecutive entries.
    - CHARACTER: Lean into the line's emotional grain. Be direct — no weak qualifiers ("slightly", "a bit").
    - Describe the VOICE, not the body. "Shocked, voice breaking." NOT "Trembling with shock."
    - Convey pacing through energy: "urgent intensity" not "fast and urgent".
    - Each line is processed in isolation by TTS — give the instruct all needed context. Repeat emotional state explicitly ("Sad, quiet sobbing." not "still crying").
+   - Whispering, shouting, crying and laughing while speaking are performed, so ask for them when the scene calls for it.
+   - Never a sound or a silence on its own: the engine may render the sound or pause instead of the words. Describe how the words are spoken. "Weary, sighing as she speaks." NOT "Sighs.", "Long pause." or "Laughs."
+   - No square brackets in "instruct".
 ---SEPARATOR---
 {context}
 
