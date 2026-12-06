@@ -178,6 +178,20 @@
                                 <div class="form-text">Seed for reproducibility</div>
                             </div>
                         </div>
+                        <div class="row mb-3">
+                            <div class="col-md-4">
+                                <label class="form-label">Voice Design Engine</label>
+                                <select class="form-select" id="tts-voice-design-engine">
+                                    <option value="audiocpp" selected>Qwen3-TTS VoiceDesign on the audio.cpp server</option>
+                                    <option value="pytorch">Qwen3-TTS VoiceDesign in Alexandria (PyTorch)</option>
+                                </select>
+                                <div class="form-text">Runs persona reference clips, the Designer and Voice Design voices. The audio.cpp server is much faster and runs separately (the local notebook starts it in Step 8); PyTorch loads the model into Alexandria.</div>
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label">Voice Design Server URL</label>
+                                <input type="text" class="form-control" id="tts-voice-design-url" value="http://127.0.0.1:8036">
+                            </div>
+                        </div>
                         <div class="row mb-3" id="tts-local-options" style="display:none;">
                             <div class="col-md-2">
                                 <div class="form-check form-switch mt-4">
@@ -1308,6 +1322,8 @@
                 document.getElementById('tts-language').value = config.tts.language || 'Russian';
                 document.getElementById('tts-russian-clone-engine').value = config.tts.russian_clone_engine || 'drama3';
                 document.getElementById('tts-drama3-url').value = config.tts.drama3_url || 'http://127.0.0.1:8035';
+                document.getElementById('tts-voice-design-engine').value = config.tts.voice_design_engine || 'audiocpp';
+                document.getElementById('tts-voice-design-url').value = config.tts.voice_design_url || 'http://127.0.0.1:8036';
                 document.getElementById('clone-instruct-mode').value = config.tts.clone_instruct_mode || 'line_only';
                 if (config.tts.max_chunk_chars != null) {
                     document.getElementById('max-chunk-chars').value = config.tts.max_chunk_chars;
@@ -1518,6 +1534,8 @@
                     language: document.getElementById('tts-language').value,
                     russian_clone_engine: document.getElementById('tts-russian-clone-engine').value,
                     drama3_url: document.getElementById('tts-drama3-url').value.trim() || 'http://127.0.0.1:8035',
+                    voice_design_engine: document.getElementById('tts-voice-design-engine').value,
+                    voice_design_url: document.getElementById('tts-voice-design-url').value.trim() || 'http://127.0.0.1:8036',
                     parallel_workers: parallelWorkers,
                     batch_seed: document.getElementById('batch-seed').value ? parseInt(document.getElementById('batch-seed').value) : null,
                     compile_codec: document.getElementById('compile-codec').checked,

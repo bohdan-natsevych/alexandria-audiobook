@@ -1209,6 +1209,15 @@ def main():
         print("No speakers to process.")
         return
 
+    # CLAUDE CODE: Every speaker needs a designed reference clip, so a missing voice
+    # design server stops the run before any LLM work.
+    from audiocpp_design import DesignError
+    try:
+        engine.check_voice_design()
+    except DesignError as e:
+        print(f"ERROR: {e}")
+        sys.exit(1)
+
     guide = load_character_guide(root)
     if guide:
         print(f"Using the character guide ({len(guide)} characters) for persona facts.")

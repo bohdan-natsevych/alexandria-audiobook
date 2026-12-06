@@ -258,6 +258,11 @@ class TTSConfig(BaseModel):
     russian_clone_engine: Literal["drama3", "espeech", "qwen_stress", "qwen"] = "drama3"
     drama3_url: str = "http://127.0.0.1:8035"
     drama3_model: str = "drama-3"
+    # CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (persona reference clips, Designer, Voice Design voices):
+    # "audiocpp" on the audio.cpp server at voice_design_url (audiocpp_design.py), "pytorch" in this process.
+    voice_design_engine: Literal["audiocpp", "pytorch"] = "audiocpp"
+    voice_design_url: str = "http://127.0.0.1:8036"
+    voice_design_model: str = "qwen3-tts-voicedesign"
     parallel_workers: int = 16  # concurrent TTS workers
     batch_seed: Optional[int] = None  # Single seed for batch mode, None/-1 = random
     compile_codec: bool = False  # torch.compile the codec for ~3-4x batch throughput (slow first run)
@@ -561,6 +566,8 @@ async def get_config():
             "language": "Russian",
             "russian_clone_engine": "drama3",
             "drama3_url": "http://127.0.0.1:8035",
+            "voice_design_engine": "audiocpp",
+            "voice_design_url": "http://127.0.0.1:8036",
             "parallel_workers": 16,
             "compile_codec": False,
             "sub_batch_enabled": True,

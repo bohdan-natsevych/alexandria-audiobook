@@ -6,6 +6,7 @@ import shutil
 import numpy as np
 import soundfile as sf
 
+import audiocpp_design
 import drama3_tts
 
 DEFAULT_PAUSE_MS = 500  # Pause between different speakers
@@ -60,6 +61,12 @@ CUT_OFF_SHARE = 0.98
 #   reference_only  - no instruct; the voice comes from the reference clip alone
 CLONE_INSTRUCT_MODES = ("line_and_traits", "line_only", "reference_only")
 DEFAULT_CLONE_INSTRUCT_MODE = "line_only"
+
+
+# CLAUDE CODE: Where Qwen3-TTS VoiceDesign runs (tts.voice_design_engine): "audiocpp" sends
+# each request to the audio.cpp server at tts.voice_design_url (audiocpp_design.py);
+# "pytorch" loads the model into this process with qwen-tts.
+VOICE_DESIGN_ENGINES = ("audiocpp", "pytorch")
 
 
 def effective_seed(batch_seed, voice_data):
@@ -136,6 +143,12 @@ class TTSEngine:
         self._drama3_url = tts_config.get("drama3_url") or drama3_tts.DEFAULT_URL
         self._drama3_model = tts_config.get("drama3_model") or drama3_tts.DEFAULT_MODEL
         self._drama3 = None
+        self._voice_design_engine = str(tts_config.get("voice_design_engine", "audiocpp")).strip().lower()
+        if self._voice_design_engine not in VOICE_DESIGN_ENGINES:
+            raise ValueError(f"tts.voice_design_engine must be one of {', '.join(VOICE_DESIGN_ENGINES)}")
+        self._voice_design_url = tts_config.get("voice_design_url") or audiocpp_design.DEFAULT_URL
+        self._voice_design_model = tts_config.get("voice_design_model") or audiocpp_design.DEFAULT_MODEL
+        self._design_client = None
 
     @property
     def mode(self):
@@ -188,6 +201,16 @@ class TTSEngine:
         if self._drama3 is None:
             self._drama3 = drama3_tts.Drama3Client(self._drama3_url, self._drama3_model)
         return self._drama3
+
+    def _voice_design_client(self):
+        if self._design_client is None:
+            self._design_client = audiocpp_design.DesignClient(self._voice_design_url, self._voice_design_model)
+        return self._design_client
+
+    def check_voice_design(self):
+        """Raise audiocpp_design.DesignError when voice design needs a server that is not running."""
+        if self._voice_design_engine == "audiocpp":
+            self._voice_design_client().check()
 
     def _get_espeech(self):
         if self._espeech_engine is None:
@@ -992,42 +1015,39 @@ class TTSEngine:
             RuntimeError: If generation fails
         """
         import time
-        import tempfile
-        import torch
 
         lang = language or self._language
         print(f"VoiceDesign: generating preview for description='{description[:80]}...'"
               f"{f', seed={seed}' if seed >= 0 else ''}")
 
-        model = self._init_local_design()
-
-        if seed >= 0:
-            torch.manual_seed(seed)
-
-        t_start = time.time()
-        wavs, sr = model.generate_voice_design(
-            text=sample_text,
-            instruct=description,
-            language=lang,
-            non_streaming_mode=True,
-            max_new_tokens=2048,
-        )
-        gen_time = time.time() - t_start
-
-        if wavs is None or len(wavs) == 0:
-            raise RuntimeError("VoiceDesign model returned no audio")
-
-        audio = np.concatenate(wavs) if len(wavs) > 1 else wavs[0]
-        duration = len(audio) / sr
-        print(f"VoiceDesign: done in {gen_time:.1f}s -> {duration:.1f}s audio")
-
-        # Save to previews directory
         previews_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "designed_voices", "previews")
         os.makedirs(previews_dir, exist_ok=True)
+        wav_path = os.path.join(previews_dir, f"preview_{int(time.time() * 1000)}.wav")
 
-        filename = f"preview_{int(time.time() * 1000)}.wav"
-        wav_path = os.path.join(previews_dir, filename)
-        self._save_wav(audio, sr, wav_path)
+        t_start = time.time()
+        if self._voice_design_engine == "audiocpp":
+            self._voice_design_client().design(description, sample_text, lang, seed, wav_path)
+            info = sf.info(wav_path)
+            sr, duration = info.samplerate, info.duration
+        else:
+            import torch
+
+            model = self._init_local_design()
+            if seed >= 0:
+                torch.manual_seed(seed)
+            wavs, sr = model.generate_voice_design(
+                text=sample_text,
+                instruct=description,
+                language=lang,
+                non_streaming_mode=True,
+                max_new_tokens=2048,
+            )
+            if wavs is None or len(wavs) == 0:
+                raise RuntimeError("VoiceDesign model returned no audio")
+            audio = np.concatenate(wavs) if len(wavs) > 1 else wavs[0]
+            duration = len(audio) / sr
+            self._save_wav(audio, sr, wav_path)
+        print(f"VoiceDesign ({self._voice_design_engine}): done in {time.time() - t_start:.1f}s -> {duration:.1f}s audio")
 
         return wav_path, sr
 

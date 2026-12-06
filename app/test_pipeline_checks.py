@@ -23,6 +23,7 @@ import soundfile as sf
 
 import character_guide
 import clip_check
+import audiocpp_design
 import drama3_tts
 import generate_personas
 import generate_script
@@ -336,6 +337,11 @@ class _FakeDrama3Server:
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):   # /health
+                self.send_response(200 if self.path == "/health" else 404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
                 with fake._lock:
@@ -431,6 +437,54 @@ class Drama3ClientTests(unittest.TestCase):
         self.assertTrue(0 <= drama3_tts.resolve_seed(-1) < 2 ** 31)
 
 
+class VoiceDesignClientTests(unittest.TestCase):
+    def setUp(self):
+        self.server = _FakeDrama3Server()
+        self.addCleanup(self.server.close)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.out = os.path.join(self.dir, "preview.wav")
+        self.client = audiocpp_design.DesignClient(self.server.url)
+
+    def test_request_carries_description_text_language_and_seed(self):
+        self.client.design("Male, low.", "Текст.", "Russian", 7, self.out)
+        self.assertEqual(self.server.bodies[-1], {"model": "qwen3-tts-voicedesign", "input": "Текст.", "seed": 7,
+                                                  "options": {"instruct": "Male, low.", "language": "Russian"}})
+        self.assertGreater(sf.info(self.out).frames, 0)
+
+    def test_random_seed_is_left_to_the_server(self):
+        self.client.design("Male, low.", "Текст.", "Russian", -1, self.out)
+        self.assertNotIn("seed", self.server.bodies[-1])
+
+    def test_server_error_is_reported(self):
+        self.server.status, self.server.reply = 500, b"boom"
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "HTTP 500.*boom"):
+            self.client.design("Male.", "Текст.", "Russian", 1, self.out)
+
+    def test_unreachable_server_says_how_to_start_it(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        client = audiocpp_design.DesignClient(f"http://127.0.0.1:{port}")
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 8"):
+            client.design("Male.", "Текст.", "Russian", 1, self.out)
+
+    def test_check_passes_when_the_server_answers(self):
+        self.client.check()
+
+    def test_check_says_how_to_start_a_missing_server(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "not reachable.*Step 8"):
+            audiocpp_design.DesignClient(f"http://127.0.0.1:{port}").check()
+
+    def test_reply_that_is_not_audio_is_an_error(self):
+        self.server.reply = b'{"error": "no"}'
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "did not return WAV"):
+            self.client.design("Male.", "Текст.", "Russian", 1, self.out)
+
+
 class TTSSettingsTests(unittest.TestCase):
     def _engine(self, **tts_cfg):
         return tts.TTSEngine({"tts": dict({"mode": "local", "language": "Russian",
@@ -514,6 +568,51 @@ class TTSSettingsTests(unittest.TestCase):
 
     def test_drama3_reference_limit(self):
         self.assertEqual(self._engine(russian_clone_engine="drama3").max_clone_ref_seconds(), 30.0)
+
+    def _design(self, engine):
+        """Run generate_voice_design; returns (wav_path, sample_rate) and deletes the preview afterwards."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            wav_path, sr = engine.generate_voice_design("Male, low.", "Текст.", seed=5)
+        self.addCleanup(os.remove, wav_path)
+        return wav_path, sr
+
+    def test_voice_design_uses_the_audiocpp_server_by_default(self):
+        engine = self._engine()
+        calls = []
+
+        class FakeDesignClient:
+            def design(self, description, text, language, seed, output_path):
+                calls.append((description, text, language, seed))
+                sf.write(output_path, np.zeros(2400, dtype=np.float32), 24000)
+
+        engine._design_client = FakeDesignClient()
+        with mock.patch.object(engine, "_init_local_design", side_effect=AssertionError("PyTorch model loaded")):
+            wav_path, sr = self._design(engine)
+        self.assertEqual(calls, [("Male, low.", "Текст.", "Russian", 5)])
+        self.assertEqual(sr, 24000)
+        self.assertGreater(sf.info(wav_path).frames, 0)
+
+    def test_voice_design_pytorch_engine_loads_the_model(self):
+        engine = self._engine(voice_design_engine="pytorch")
+        model = types.SimpleNamespace(
+            generate_voice_design=lambda **kw: ([np.zeros(2400, dtype=np.float32)], 24000))
+        with mock.patch.object(engine, "_init_local_design", return_value=model):
+            wav_path, sr = self._design(engine)
+        self.assertEqual(sr, 24000)
+
+    def test_voice_design_check_needs_no_server_with_pytorch(self):
+        engine = self._engine(voice_design_engine="pytorch", voice_design_url="http://127.0.0.1:1")
+        engine.check_voice_design()
+
+    def test_voice_design_check_asks_the_audiocpp_server(self):
+        engine = self._engine()
+        engine._design_client = mock.Mock()
+        engine.check_voice_design()
+        engine._design_client.check.assert_called_once_with()
+
+    def test_unknown_voice_design_engine_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "voice_design_engine"):
+            self._engine(voice_design_engine="gpu")
 
     def _lora_batch(self, batch_seed):
         """Run _local_batch_lora on a fake model; returns [(seed, texts, instructs)] per generate call."""

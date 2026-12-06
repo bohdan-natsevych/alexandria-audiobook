@@ -131,7 +131,7 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 
 ### Option D: Local Notebook (Windows, single GPU)
 
-`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with a Qwen GGUF model for the LLM stages, an audio.cpp server with Fish Audio Drama 3 for the character voices, and the app. The GPU is shared, so the notebook runs the work in stages (script and review, personas, audio), each started by its own cell; the audio stage stops the LLM and starts the Drama 3 server. Open it in VS Code with a Python 3.10 kernel and run the steps in order. Models are kept in `alexandria_local_models/` next to the repo.
+`alexandria_local_steps_run.ipynb` installs and runs everything on one Windows PC with a 12 GB NVIDIA GPU (tested on an RTX 3060): a llama.cpp server with a Qwen GGUF model for the LLM stages, audio.cpp servers with Qwen3-TTS VoiceDesign for the persona voices and Fish Audio Drama 3 for the character voices, and the app. The GPU is shared, so the notebook runs the work in stages (script and review, personas, audio), each started by its own cell; the persona stage runs the LLM next to the voice design server, and the audio stage stops both and starts the Drama 3 server. Open it in VS Code with a Python 3.10 kernel and run the steps in order. Models are kept in `alexandria_local_models/` next to the repo.
 
 ## First Launch — What to Expect
 
@@ -155,7 +155,7 @@ The TTS models are **not** included in the install. They download automatically 
 
 - **Each model variant is ~3.5 GB** (CustomVoice, Base/Clone, VoiceDesign)
 - Only the variant you use gets downloaded (most users start with CustomVoice)
-- With TTS Language **Russian**, clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker select another Russian Clone Engine). Qwen Russian Stress downloads ~4.6 GB and RUAccent (first load ~30 s)
+- With TTS Language **Russian**, clone voices use Fish Audio Drama 3 by default, which needs its own audio.cpp server (the local notebook installs and starts it; with Pinokio, Colab or Docker select another Russian Clone Engine). Voice design also defaults to an audio.cpp server (Qwen3-TTS VoiceDesign bf16 GGUF, ~6 GB GPU); without one set **Voice Design Engine** to PyTorch. Qwen Russian Stress downloads ~4.6 GB and RUAccent (first load ~30 s)
 - Downloads happen in the background — **check the Pinokio terminal** for progress
 - The web UI may appear frozen during this time. It is not — it's waiting for the download to finish
 - After the first download, models are cached locally and load in seconds
@@ -260,6 +260,8 @@ Configure connections to your LLM and TTS engine.
 - **Scene Break Pause** - Silence in milliseconds at a `***` scene break (default: 1500)
 - **Russian Clone Engine** - Engine for clone voices when Language is Russian: **Fish Audio Drama 3** (default; audio.cpp server, performs line directions, plain text, 30 s reference limit), **Qwen Russian Stress** (RUAccent stress marks, follows instructions), **ESpeech** (F5-TTS with stress marks, 12 s reference limit, ignores instructions) or **Qwen3-TTS** (Base). Parallel workers, sub-batching and Max New Tokens do not affect Drama 3
 - **Drama 3 Server URL** - Address of the audio.cpp server that runs Drama 3 (default `http://127.0.0.1:8035`)
+- **Voice Design Engine** - Where Qwen3-TTS VoiceDesign runs for persona reference clips, the Designer and Voice Design voices: **on the audio.cpp server** (default; the bf16 GGUF from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), about 12x faster than PyTorch on an RTX 3060) or **in Alexandria (PyTorch)**
+- **Voice Design Server URL** - Address of the audio.cpp server that runs voice design (default `http://127.0.0.1:8036`)
 - **Clone Voice Instructions (Qwen, Drama 3)** - What local Qwen and Drama 3 clone voices receive besides the reference clip: line emotion only (default), line emotion + stable voice traits, or nothing. Changing it marks those lines pending, so you can render a few and compare
 - **Whisper check** - Speech recognition (CPU) checks each rendered line: its ending, or with Drama 3 the whole line (missing, repeated or drawn-out words). Failed lines are re-rendered after the others up to **Check Retry Passes** times (default 3, the last time in two halves). On by default
 - **Optimize Batch Order** - Group batch renders by voice type for GPU efficiency (on by default)
