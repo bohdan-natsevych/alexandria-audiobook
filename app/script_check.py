@@ -7,6 +7,7 @@ valid one. Every reply is therefore compared word by word with the text it was
 made from before it is accepted.
 """
 import difflib
+import html
 import re
 
 # CLAUDE CODE: Thresholds for the word alignment. A faithful reply differs from
@@ -20,13 +21,48 @@ MIN_PART_COVERAGE = 0.75      # same, for each source sentence and each reply en
 MIN_PART_WORDS = 4            # shorter sentences/entries are only counted in the totals
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
-_NON_WORD = re.compile(r"[^\w]+")
+# CLAUDE CODE: A word is a run of digits, of Cyrillic letters or of other letters, so a
+# word glued to the next one where the alphabet changes (plain-text exports drop the
+# spaces around italics: "посылWarhammer 40,000всегда") splits as the LLM writes it.
+_WORD = re.compile(r"\d+|[Ѐ-ӿ]+|[^\W\d_Ѐ-ӿ]+")
+# CLAUDE CODE: Markup that plain-text book exports (e.g. RuLit .txt) leave in the
+# text and that is never spoken: HTML entities ("&lt;Дом,&gt;" for "<Дом,>"; a
+# mistyped one such as "&ggt;" counts as a separator) and image markers
+# ("[Картинка: _4.jpg]"). The LLM writes the decoded text without the markers, so
+# the word comparison sees what the markup stands for.
+_MARKUP = re.compile(r"&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);|\[(?:Картинка|Image)\s*:[^\]\n]*\]")
+
+
+def _plain_chars(text):
+    """`text` with its markup replaced (strip_markup), plus for each character of the
+    result the (start, end) range of `text` it comes from."""
+    out, ranges, pos = [], [], 0
+    for m in _MARKUP.finditer(text):
+        out.extend(text[pos:m.start()])
+        ranges.extend((i, i + 1) for i in range(pos, m.start()))
+        token = m.group()
+        decoded = html.unescape(token) if token.startswith("&") else ""
+        if decoded == token:
+            decoded = " "
+        out.extend(decoded)
+        ranges.extend([(m.start(), m.end())] * len(decoded))
+        pos = m.end()
+    out.extend(text[pos:])
+    ranges.extend((i, i + 1) for i in range(pos, len(text)))
+    return "".join(out), ranges
+
+
+def strip_markup(text):
+    """`text` with HTML entities decoded (a malformed one becomes a space) and image
+    markers removed."""
+    return _plain_chars(str(text or ""))[0]
 
 
 def words(text):
-    """Lower-case words of `text`; punctuation and dashes separate words, ё counts as е."""
-    text = str(text or "").lower().replace("ё", "е").replace("_", " ")
-    return [w for w in _NON_WORD.split(text) if w]
+    """Lower-case words of `text` (_WORD); punctuation and dashes separate words, ё counts
+    as е, markup (strip_markup) is not a word."""
+    text = strip_markup(text).lower().replace("ё", "е").replace("_", " ")
+    return _WORD.findall(text)
 
 
 def entry_problems(entries, require_instruct=True):
@@ -111,17 +147,9 @@ def attempt_messages(system_prompt, user_prompt, rejected_reply=None, problems=N
 
 def word_spans(text):
     """(start, end) character offsets in `text` of each word returned by words(text)."""
-    text = str(text or "")
-    lowered = text.lower().replace("ё", "е").replace("_", " ")
-    spans = []
-    pos = 0
-    for word in _NON_WORD.split(lowered):
-        if not word:
-            continue
-        start = lowered.index(word, pos)
-        pos = start + len(word)
-        spans.append((start, pos))
-    return spans
+    plain, ranges = _plain_chars(str(text or ""))
+    lowered = plain.lower().replace("ё", "е").replace("_", " ")
+    return [(ranges[m.start()][0], ranges[m.end() - 1][1]) for m in _WORD.finditer(lowered)]
 
 
 def align_words(a, b):

@@ -33,6 +33,7 @@ import review_script
 import ru_stress
 import tts
 from book_structure import HEADING, SCENE_BREAK, split_book, structure_entry
+import script_check
 from script_check import carry_field, coverage_problems, entry_problems, locate_passage
 
 
@@ -80,6 +81,36 @@ class ScriptCheckTests(unittest.TestCase):
 
     def test_same_length_different_words_are_rejected(self):
         self.assertTrue(coverage_problems(self.SRC, _entries("Some other words stand here now. And more of them appear.")))
+
+    # Real lines of a RuLit .txt book: escaped angle brackets, a mistyped entity and an image marker.
+    MARKUP_SRC = ("&lt;Дом,&gt;произнёс голос. &lt;Дом,&ggt;произнёс голос.\n"
+                  "[Картинка: _4.jpg] \n Керия и Вароника Сюлат разговаривают на языке жестов.")
+
+    def test_html_entities_and_image_markers_are_not_words(self):
+        # The LLM writes the decoded text and leaves the marker out; that is a faithful reply.
+        self.assertEqual(coverage_problems(self.MARKUP_SRC, _entries(
+            "«Дом», произнёс голос.", "«Дом», произнёс голос.",
+            "Керия и Вароника Сюлат разговаривают на языке жестов.")), [])
+        self.assertEqual(script_check.words("caf&eacute; &#1044;ом"), ["café", "дом"])
+        spans = script_check.word_spans(self.MARKUP_SRC)
+        self.assertEqual([self.MARKUP_SRC[a:b] for a, b in spans[:4]], ["Дом", "произнёс", "голос", "Дом"])
+        self.assertEqual(len(spans), len(script_check.words(self.MARKUP_SRC)))
+        self.assertEqual(self.MARKUP_SRC[spans[6][0]:spans[6][1]], "Керия")
+
+    def test_words_glued_across_scripts_or_digits_are_split(self):
+        # Real line of a RuLit .txt book: italics were dropped with the spaces around them.
+        src = "Главный посылWarhammer 40,000всегда заключался в том, что человечество уничтожало само себя."
+        self.assertEqual(coverage_problems(src, _entries(
+            "Главный посыл Warhammer 40,000 всегда заключался в том, что человечество уничтожало само себя.")), [])
+        self.assertEqual(script_check.words("посылWarhammer 40,000всегда"),
+                         ["посыл", "warhammer", "40", "000", "всегда"])
+        self.assertEqual([src[a:b] for a, b in script_check.word_spans(src)][1:6],
+                         ["посыл", "Warhammer", "40", "000", "всегда"])
+
+    def test_strip_markup_cleans_an_uploaded_text(self):
+        self.assertEqual(script_check.strip_markup(self.MARKUP_SRC),
+                         "<Дом,>произнёс голос. <Дом, произнёс голос.\n \n Керия и Вароника Сюлат разговаривают на языке жестов.")
+        self.assertEqual(script_check.strip_markup("Plain text & more."), "Plain text & more.")
 
     def test_repeated_entry_is_rejected(self):
         self.assertTrue(coverage_problems(self.SRC, _entries("The first sentence is here.", "The first sentence is here.",

@@ -10,6 +10,7 @@ Usage:
 import argparse
 import io
 import json
+import os
 import sys
 import time
 import requests
@@ -437,6 +438,20 @@ def test_upload_file():
     assert_key(data, "path")
     if data["filename"] != f"{TEST_PREFIX}upload.txt":
         raise TestFailure(f"Unexpected filename: {data['filename']}")
+
+
+def test_upload_txt_drops_markup():
+    content = "&lt;Дом,&gt;произнёс голос.\n[Картинка: _4.jpg]\nКонец.".encode("utf-8")
+    files = {"file": (f"{TEST_PREFIX}markup.txt", io.BytesIO(content), "text/plain")}
+    r = post("/api/upload", files=files)
+    assert_status(r, 200)
+    path = r.json()["path"]
+    if not os.path.exists(path):
+        return  # server on another machine: the saved file cannot be read here
+    with open(path, encoding="utf-8") as f:
+        saved = f.read()
+    if saved != "<Дом,>произнёс голос.\n\nКонец.":
+        raise TestFailure(f"Markup left in the uploaded text: {saved!r}")
 
 
 # ── Section 4: Annotated Script ─────────────────────────────
@@ -1360,6 +1375,7 @@ def run_all_tests():
 
     section("Upload")
     run_test("upload_file", test_upload_file)
+    run_test("upload_txt_drops_markup", test_upload_txt_drops_markup)
 
     section("Annotated Script")
     run_test("get_annotated_script", test_get_annotated_script)

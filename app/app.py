@@ -833,6 +833,18 @@ async def upload_file(file: UploadFile = File(...)):
         with open(txt_path, 'w', encoding='utf-8') as f:
             f.write(text)
         file_path = txt_path
+    elif file.filename.lower().endswith('.txt'):
+        # CLAUDE CODE: Plain-text book exports can carry HTML entities and image markers,
+        # which TTS would read aloud; save the text without them (script_check.strip_markup).
+        from script_check import strip_markup
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                text = f.read()
+        except UnicodeDecodeError:
+            text = None
+        if text is not None and strip_markup(text) != text:
+            with open(file_path, 'w', encoding='utf-8', newline='') as f:
+                f.write(strip_markup(text))
 
     # Save input path to state.json to be compatible with original scripts if needed
     state_path = os.path.join(ROOT_DIR, "state.json")
