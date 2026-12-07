@@ -804,8 +804,14 @@ class GroupingTests(unittest.TestCase):
     def test_split_in_two_prefers_the_sentence_end_nearest_the_middle(self):
         self.assertEqual(project.split_in_two("One two three. Four five six. Seven eight nine."),
                          ["One two three. Four five six.", "Seven eight nine."])
-        self.assertEqual(project.split_in_two("one two three four"), ["one two", "three four"])
+        self.assertEqual(project.split_in_two("alpha bravo charlie delta"), ["alpha bravo", "charlie delta"])
         self.assertEqual(project.split_in_two("word"), ["word"])
+
+    def test_split_in_two_keeps_short_words_with_the_next_half(self):
+        # Real line (chunk 161 of example1.txt): a half ending in "и" made Drama 3 add a junk word after it.
+        self.assertEqual(project.split_in_two("Офицер легко улыбнулся и перешел к интересующей его теме:"),
+                         ["Офицер легко улыбнулся и перешел", "к интересующей его теме:"])
+        self.assertEqual(project.split_in_two("a b c d"), ["a b", "c d"])   # only short words: any space
 
 
 class ClipCheckTests(unittest.TestCase):
@@ -939,6 +945,28 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(problem("Яя спит. Мама сисяс пьиет. Я озьна бить тут.",
                                  "Яя спит, мама сися спит, Я ось набить тут.", 7.1, "russian"), "")
         self.assertEqual(problem(self.LINE, self.LINE + " Спасибо.", 14.0, "russian"), "")
+
+    # Real Drama 3 render of chunk 911 of example1.txt, cut by the server after "мягким": the clip
+    # reads the first sentence twice, Whisper writes it once, so only the two dropped words show.
+    DROP_LINE = 'Черноволосый мужчина, представленный как Баленн-дит-Варес, отозвался мягким тихим голосом. Но улыбка была как у злого пса.'
+    DROP_HEARD = 'Черноволосый мужчина, представленный как Бален Дит Варес, отозвался мягким. Но улыбка была как у злого пса.'
+
+    def test_dropped_phrase_inside_the_line_fails(self):
+        self.assertEqual(clip_check.whole_line_problem(self.DROP_LINE, self.DROP_HEARD, 15.0, "russian"),
+                         "misses words")
+
+    def test_unwritten_laughter_and_joined_name_pass(self):
+        # Real passing renders (chunks 784 and 489): Whisper writes no laughter and hears a
+        # hyphenated invented name as one word.
+        problem = clip_check.whole_line_problem
+        self.assertEqual(problem(
+            'Местные быстро смекнули, прямо с неба падает добро, которое не исчезнет, вот так то. Много животных было… ха–ха–ха… присвоено. Это была настоящая гонка – кто окажется быстрее: мы или ближайший горожанин.',
+            'Местные быстро смекнули. Прямо с неба падает добро, которое не исчезнет. Вот так-то. Много животных было присвоено. Это была настоящая гонка. Кто окажется быстрее? Мы или ближайший горожанин?',
+            15.0, "russian"), "")
+        self.assertEqual(problem(
+            'Берения–кас–Онелль преждевременно рожает. Должна быть двойня, трудные роды. Когда умерла старая Вельда, я стала акушеркой в этом городе, от племянницы чародея другого и не ждали.',
+            'Берения Касанель преждевременно рожает. Должна быть двойня. Трудные роды. Когда умерла старая Вельда, я стала акушеркой в этом городе. От племянницы-чародея другого и не ждали.',
+            14.0, "russian"), "")
 
     def test_whole_check_hears_the_whole_clip(self):
         out = tempfile.mkdtemp()

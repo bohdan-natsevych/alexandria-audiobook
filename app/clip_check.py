@@ -41,6 +41,13 @@ SLACK_SECONDS = 3.0
 # function words, or a sign-off after the end of the clip).
 REPEAT_RUN_WORDS = 3
 JUNK_WORD_LETTERS = 3
+# Line words not heard in one place inside the line: a dropped phrase fails the
+# clip even when coverage stays above WHOLE_MIN_COVERAGE (e.g. Drama 3 re-reads
+# the text before a mid-sentence cut instead of the words after it, and Whisper
+# writes the repeat once). Laughter ("ха-ха") that Whisper does not write and a
+# hyphenated name heard as one word stay below DROPPED_RUN_LETTERS or match.
+DROPPED_RUN_WORDS = 2
+DROPPED_RUN_LETTERS = 8
 
 
 def _words(text, language=None):
@@ -111,6 +118,28 @@ def _inserted_runs(exp, got):
     return runs
 
 
+def _dropped_runs(exp, got):
+    """Runs of consecutive line words, before the line's end, that are not heard
+    (no fuzzy match among the heard words of the same differing stretch, not even
+    as one joined word) and are long enough to be a dropped phrase."""
+    runs = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+        if op not in ("delete", "replace") or i2 >= len(exp):
+            continue
+        heard = got[j1:j2]
+        run = []
+        for word in exp[i1:i2] + [None]:
+            if word is not None and not any(_ratio(word, w) >= LAST_WORD_MATCH for w in heard):
+                run.append(word)
+                continue
+            joined = "".join(run)
+            if (len(run) >= DROPPED_RUN_WORDS and len(joined) >= DROPPED_RUN_LETTERS
+                    and not any(_ratio(joined, w) >= LAST_WORD_MATCH for w in heard)):
+                runs.append(run)
+            run = []
+    return runs
+
+
 def whole_line_problem(expected, heard, seconds, language=None):
     """Why a clip of `seconds` whose whole transcript is `heard` does not speak
     `expected`: "ends early", "misses words", "repeats words", "extra words", "too long", or ""."""
@@ -119,7 +148,7 @@ def whole_line_problem(expected, heard, seconds, language=None):
         return ""
     if not ending_heard(expected, heard, language):
         return "ends early"
-    if _coverage(exp, got) < WHOLE_MIN_COVERAGE:
+    if _coverage(exp, got) < WHOLE_MIN_COVERAGE or _dropped_runs(exp, got):
         return "misses words"
     factor, extra = MAX_EXTRA_WORDS
     if len(got) > factor * len(exp) + extra:

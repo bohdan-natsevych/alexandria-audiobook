@@ -33,6 +33,10 @@ MAX_CHUNK_CHARS = 500
 SCENE_BREAK_PAUSE_MS = 1500
 # CLAUDE CODE: Silence between the two halves of a line rendered in halves (last clip check retry).
 HALF_JOIN_PAUSE_MS = 300
+# CLAUDE CODE: A half cut at a space ends with a word of at least this many letters when it can:
+# shorter words (и, к, of, the) belong to the next phrase, and a half ending in one made Drama 3
+# add a junk word to finish it.
+HALF_CUT_WORD_LETTERS = 4
 
 # Voice config fields that change how a clip sounds; part of each clip's render signature.
 _VOICE_SIGNATURE_FIELDS = ("type", "voice", "character_style", "default_style", "ref_audio",
@@ -83,14 +87,24 @@ def split_long_text(text, max_chars=MAX_CHUNK_CHARS):
 
 def split_in_two(text):
     """`text` as two pieces, cut at the sentence end nearest its middle, else at
-    clause punctuation, else at a space (each only in the middle half of the
-    text, a space anywhere as the last resort); [text] when there is no place to cut."""
+    clause punctuation, else at a space after a word of HALF_CUT_WORD_LETTERS
+    letters (each only in the middle half of the text), else at any space nearest
+    the middle; [text] when there is no place to cut."""
     text = text.strip()
     middle = len(text) / 2
+
+    def in_middle(cut):
+        return len(text) / 4 <= cut <= len(text) * 3 / 4
+
+    def after_long_word(cut):
+        return sum(ch.isalpha() for ch in text[:cut].split()[-1]) >= HALF_CUT_WORD_LETTERS
+
     for n, pattern in enumerate(_CUT_PATTERNS):
         cuts = [m.end() for m in re.finditer(pattern, text) if 0 < m.end() < len(text)]
         if n < len(_CUT_PATTERNS) - 1:
-            cuts = [c for c in cuts if len(text) / 4 <= c <= len(text) * 3 / 4]
+            cuts = [c for c in cuts if in_middle(c)]
+        else:
+            cuts = [c for c in cuts if in_middle(c) and after_long_word(c)] or cuts
         if cuts:
             cut = min(cuts, key=lambda c: abs(c - middle))
             return [text[:cut].strip(), text[cut:].strip()]
