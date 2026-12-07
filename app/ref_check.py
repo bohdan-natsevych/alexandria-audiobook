@@ -161,7 +161,10 @@ def _normalize(text, language=None):
 def text_match(expected, heard, language=None):
     """Similarity of two texts from 0 to 1, ignoring case, punctuation, stress marks
     and e/yo; with `language`, numbers written as digits match their spoken words."""
-    return difflib.SequenceMatcher(None, _normalize(expected, language), _normalize(heard, language)).ratio()
+    # autojunk would ignore the most frequent characters of a text of 200+ characters
+    # (spaces, common letters) and score small differences as large ones.
+    return difflib.SequenceMatcher(None, _normalize(expected, language), _normalize(heard, language),
+                                   autojunk=False).ratio()
 
 
 def contains_text(haystack_lines, text):

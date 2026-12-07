@@ -635,20 +635,36 @@ def shorten_ref_text(text, max_chars):
 
 # CLAUDE CODE: A take matching ref_text this well is used without trying more.
 REF_MATCH_GOOD = 0.97
-# Below this the clip says something other than ref_text, which a clone voice
-# would carry into every line it reads.
+# Below this the clip may say something other than ref_text, or Whisper did not
+# understand it (an accent or a lisp spelled out in the book). The best take is
+# still used, and the Voices tab asks the user to choose take and text (Fix).
 REF_MATCH_MIN = 0.8
 # Clip length preferred among takes that match their text equally well.
 REF_TARGET_SECONDS = 30.0
+# Folder (under designed_voices/) for the takes of a voice whose text check is open.
+REF_TAKES_DIR = "takes"
+
+
+def _remove_files(paths):
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _design_reference(engine, description, ref_text, takes=1, language=None):
-    """Design up to `takes` reference clips and return the best (wav_path, ref_text).
+    """Design up to `takes` reference clips and return (wav_path, ref_text, check) of the best.
 
     Each take is trimmed of silent edges and must fit the clone reference limit
     (a too-long take shortens the text for the next one). Takes are transcribed;
-    the one whose transcript matches its text best wins, then the one closest to
-    REF_TARGET_SECONDS. Takes that are not chosen are deleted.
+    one without speech is dropped. The take whose transcript matches its text best
+    wins, then the one closest to REF_TARGET_SECONDS.
+
+    check is None when the winner matches at least REF_MATCH_MIN, and the other
+    takes are deleted. Otherwise it is {"takes": [{"path", "match", "heard",
+    "text"}, ...]} with every take that has speech, best first; their files are
+    kept for the Fix window.
     """
     from ref_check import text_match, transcribe, trim_silent_edges
     from utils import audio_duration_seconds
@@ -656,8 +672,7 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
     max_seconds = engine.max_clone_ref_seconds()
     if max_seconds is not None:
         ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
-    best = None
-    rejected = []
+    candidates, rejected, too_long = [], [], 0
     for take in range(1, max(1, int(takes)) + 1):
         wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
         trim_silent_edges(wav_path)
@@ -665,37 +680,90 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
         if max_seconds is not None and seconds > max_seconds:
             print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
             rejected.append(wav_path)
+            too_long += 1
             ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * 0.85))
             continue
-        heard = transcribe(wav_path, language)
+        heard = " ".join(str(transcribe(wav_path, language) or "").split())
+        if not heard:
+            print(f"Take {take}: {seconds:.1f}s, no speech heard.")
+            rejected.append(wav_path)
+            continue
         score = text_match(ref_text, heard, language)
         print(f"Take {take}: {seconds:.1f}s, text match {score:.0%}. Heard: {heard}")
-        candidate = (score, -abs(seconds - REF_TARGET_SECONDS), wav_path, ref_text)
-        if best is None or candidate[:2] > best[:2]:
-            if best is not None:
-                rejected.append(best[2])
-            best = candidate
-        else:
-            rejected.append(wav_path)
+        candidates.append({"path": wav_path, "match": score, "heard": heard, "text": ref_text, "seconds": seconds})
         if score >= REF_MATCH_GOOD:
             break
-    for path in rejected:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    if best is None:
-        raise RuntimeError(f"every take was over the {max_seconds:.0f}s reference limit")
-    if best[0] < REF_MATCH_MIN:
-        try:
-            os.remove(best[2])
-        except OSError:
-            pass
-        raise RuntimeError(
-            f"best take matches its text only {best[0]:.0%} (needs {REF_MATCH_MIN:.0%}); "
-            "run Generate Personas again to retry this speaker"
-        )
-    return best[2], best[3]
+    if not candidates:
+        _remove_files(rejected)
+        if too_long and too_long == len(rejected):
+            raise RuntimeError(f"every take was over the {max_seconds:.0f}s reference limit")
+        raise RuntimeError("no speech in any take within the length limit")
+    candidates.sort(key=lambda c: (c["match"], -abs(c["seconds"] - REF_TARGET_SECONDS)), reverse=True)
+    best = candidates[0]
+    check = None
+    if best["match"] >= REF_MATCH_MIN:
+        rejected += [c["path"] for c in candidates[1:]]
+    else:
+        check = {"takes": [{k: c[k] for k in ("path", "match", "heard", "text")} for c in candidates]}
+        print(f"The best take matches its text only {best['match']:.0%} (Whisper may not understand this voice). "
+              "It is used with the script text; listen to the takes and choose with Fix in the Voices tab.")
+    _remove_files(rejected)
+    return best["path"], best["text"], check
+
+
+def _clear_ref_check(root, voice_entry):
+    """Close the voice's text check and delete the takes it kept."""
+    check = voice_entry.pop("ref_check", None) or {}
+    _remove_files(os.path.join(root, take["audio"]) for take in check.get("takes") or [] if take.get("audio"))
+
+
+def _set_designed_voice_text(root, filename, text):
+    """Store text as the sample text of the designed voice saved as designed_voices/filename."""
+    dest_dir = os.path.join(root, "designed_voices")
+    manifest_path = os.path.join(dest_dir, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return
+    for entry in manifest:
+        if entry.get("filename") == filename:
+            entry["sample_text"] = text
+            meta_path = os.path.join(dest_dir, f"{entry.get('id')}_meta.json")
+            try:
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                meta["ref_text"] = text
+                _atomic_json_write(meta, meta_path)
+            except (OSError, ValueError):
+                pass
+    _atomic_json_write(manifest, manifest_path)
+
+
+def resolve_ref_check(root, voice_config, speaker, take, use):
+    """Apply the choice made in the Fix window: take (index into the check's takes)
+    becomes the speaker's reference clip, with its script text (use="script") or
+    what Whisper heard (use="heard") as the reference text. Raises ValueError when
+    the speaker has no open check, its clip changed since, or the choice is invalid."""
+    entry = voice_config.get(speaker) or {}
+    check = entry.get("ref_check")
+    if not check:
+        raise ValueError(f"{speaker} has no text check to fix")
+    if os.path.normpath(entry.get("ref_audio") or "") != os.path.normpath(check.get("ref_audio") or ""):
+        raise ValueError(f"{speaker} uses another clip now; its text check no longer applies")
+    takes = check.get("takes") or []
+    if not 0 <= take < len(takes):
+        raise ValueError(f"take {take + 1} does not exist")
+    if use not in ("script", "heard"):
+        raise ValueError('use must be "script" or "heard"')
+    chosen = takes[take]
+    text = chosen["text"] if use == "script" else chosen["heard"]
+    ref_path = os.path.join(root, entry["ref_audio"])
+    # copyfile gives the clip a new modification time, so lines rendered with the old one show as pending.
+    shutil.copyfile(os.path.join(root, chosen["audio"]), ref_path)
+    entry["ref_text"] = text
+    _clear_ref_check(root, entry)
+    _set_designed_voice_text(root, os.path.basename(ref_path), text)
 
 
 def _working_clone_reference(root, voice_entry):
@@ -722,7 +790,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     so a mood in the description does not compete with each line's own emotion.
     """
     try:
-        wav_path, ref_text = _design_reference(engine, description, ref_text, **(design_opts or {}))
+        wav_path, ref_text, check = _design_reference(engine, description, ref_text, **(design_opts or {}))
         dest_dir = os.path.join(root, "designed_voices")
         os.makedirs(dest_dir, exist_ok=True)
         safe = sanitize_filename(speaker)
@@ -735,6 +803,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             raise RuntimeError(f"copied reference clip {dest_path} is empty")
 
         voice_entry = voice_config.get(speaker, {})
+        _clear_ref_check(root, voice_entry)
         voice_entry.update({
             "type": "clone",
             "ref_audio": os.path.relpath(dest_path, root).replace('\\\\', '/'),
@@ -743,6 +812,16 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             "character_style": voice_traits,
             "seed": -1
         })
+        if check:
+            takes_dir = os.path.join(dest_dir, REF_TAKES_DIR)
+            os.makedirs(takes_dir, exist_ok=True)
+            kept = []
+            for n, take in enumerate(check["takes"], 1):
+                take_path = os.path.join(takes_dir, f"{voice_id}_take{n}.wav")
+                shutil.move(take["path"], take_path)
+                kept.append({"audio": os.path.relpath(take_path, root).replace("\\", "/"),
+                             "match": round(take["match"], 3), "heard": take["heard"], "text": take["text"]})
+            voice_entry["ref_check"] = {"ref_audio": voice_entry["ref_audio"], "takes": kept}
         voice_config[speaker] = voice_entry
 
         meta_path = os.path.join(dest_dir, f"{voice_id}_meta.json")

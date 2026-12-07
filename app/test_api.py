@@ -533,6 +533,22 @@ def test_save_voice_config():
         raise TestFailure(f"Expected status=saved, got {data}")
 
 
+def test_ref_check_unknown_voice_404():
+    r = post(f"/api/voices/{TEST_PREFIX}no_such_voice/ref_check", json={"take": 0, "use": "script"})
+    assert_status(r, 404)
+
+
+def test_ref_check_without_open_check_400():
+    # The voice saved by test_save_voice_config has no text check to fix.
+    r = post(f"/api/voices/{TEST_PREFIX}voice/ref_check", json={"take": 0, "use": "script"})
+    assert_status(r, 400)
+
+
+def test_ref_check_rejects_unknown_text_choice():
+    r = post(f"/api/voices/{TEST_PREFIX}voice/ref_check", json={"take": 0, "use": "llm"})
+    assert_status(r, 422)
+
+
 # ── Section 7: Chunks ───────────────────────────────────────
 
 def test_get_chunks():
@@ -1358,6 +1374,9 @@ def run_all_tests():
     section("Voices")
     run_test("get_voices", test_get_voices)
     run_test("save_voice_config", test_save_voice_config)
+    run_test("ref_check_unknown_voice_404", test_ref_check_unknown_voice_404)
+    run_test("ref_check_without_open_check_400", test_ref_check_without_open_check_400)
+    run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)
 
     section("Chunks")
     run_test("get_chunks", test_get_chunks)

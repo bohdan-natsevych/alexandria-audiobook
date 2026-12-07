@@ -239,13 +239,129 @@ class PersonaTests(unittest.TestCase):
         take = os.path.join(root, "take.wav")
         sf.write(take, np.full(2400, 1000, dtype=np.int16), 24000)
         voice_config = {}
-        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello there.")):
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (take, "Hello there.", None)):
             ok = generate_personas._save_generated_preview(
                 root, None, voice_config, "ANNA", "Female, 30, warm. Usually anxious and fearful.",
                 "Hello there.", voice_traits="Female, about 30, warm mid pitch.")
         self.assertTrue(ok)
         self.assertEqual(voice_config["ANNA"]["character_style"], "Female, about 30, warm mid pitch.")
         self.assertIn("fearful", voice_config["ANNA"]["description"])
+
+    def _design(self, heard_texts):
+        """Run _design_reference with fake takes that Whisper hears as heard_texts, one per take.
+        Returns ((wav_path, ref_text, check), paths of the takes made)."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        made = []
+
+        class Engine:
+            def max_clone_ref_seconds(self):
+                return 30.0
+
+            def generate_voice_design(self, description, sample_text):
+                path = os.path.join(root, f"take{len(made)}.wav")
+                sf.write(path, np.full(24000, 1000, dtype=np.int16), 24000)
+                made.append(path)
+                return path, 24000
+
+        heard = iter(heard_texts)
+        with mock.patch.object(ref_check, "transcribe", lambda path, language: next(heard)), \
+                mock.patch.object(ref_check, "trim_silent_edges", lambda path: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return generate_personas._design_reference(Engine(), "Girl, 6.", "Зъясьте, мама! Укъяю козю.",
+                                                       takes=len(heard_texts), language="ru"), made
+
+    def test_a_take_below_the_match_bar_is_used_and_all_takes_are_kept(self):
+        (wav_path, ref_text, check), made = self._design(["Ну мама.", "Здрасте, мама! Хочу козу."])
+        self.assertEqual(wav_path, made[1])   # the better match
+        self.assertEqual(ref_text, "Зъясьте, мама! Укъяю козю.")
+        self.assertEqual([t["path"] for t in check["takes"]], [made[1], made[0]])
+        self.assertEqual(check["takes"][0]["heard"], "Здрасте, мама! Хочу козу.")
+        self.assertEqual(check["takes"][0]["text"], "Зъясьте, мама! Укъяю козю.")
+        self.assertGreater(check["takes"][0]["match"], check["takes"][1]["match"])
+        self.assertTrue(all(os.path.exists(p) for p in made))
+
+    def test_a_take_that_matches_needs_no_check(self):
+        (wav_path, ref_text, check), made = self._design(["Зъясьте, мама! Укъяю козю."])
+        self.assertEqual((ref_text, check), ("Зъясьте, мама! Укъяю козю.", None))
+
+    def test_takes_without_speech_fail(self):
+        with self.assertRaisesRegex(RuntimeError, "no speech"):
+            self._design(["", " "])
+
+    def test_a_take_without_speech_is_not_offered(self):
+        (wav_path, ref_text, check), made = self._design(["", "Здрасте, мама!"])
+        self.assertEqual([t["path"] for t in check["takes"]], [made[1]])
+        self.assertFalse(os.path.exists(made[0]))
+
+    def _saved_low_match_voice(self):
+        """A voice saved by _save_generated_preview from two takes that both missed the match bar.
+        Returns (root, voice_config)."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        takes = []
+        for n, level in enumerate((1000, 2000)):
+            path = os.path.join(root, f"t{n}.wav")
+            sf.write(path, np.full(2400, level, dtype=np.int16), 24000)
+            takes.append(path)
+        check = {"takes": [{"path": takes[0], "match": 0.78, "heard": "Здрасте, мама!", "text": "Зъясьте, мама!"},
+                           {"path": takes[1], "match": 0.7, "heard": "Здесь мама!", "text": "Зъясьте, мама!"}]}
+        voice_config = {}
+        with mock.patch.object(generate_personas, "_design_reference",
+                               lambda *a, **k: (takes[0], "Зъясьте, мама!", check)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(generate_personas._save_generated_preview(
+                root, None, voice_config, "МЕЕХАЛА", "Girl, 6.", "Зъясьте, мама!"))
+        return root, voice_config
+
+    def test_a_low_match_voice_keeps_its_takes_for_the_fix_window(self):
+        root, voice_config = self._saved_low_match_voice()
+        entry = voice_config["МЕЕХАЛА"]
+        self.assertEqual(entry["ref_text"], "Зъясьте, мама!")
+        self.assertEqual(entry["ref_check"]["ref_audio"], entry["ref_audio"])
+        self.assertEqual([t["match"] for t in entry["ref_check"]["takes"]], [0.78, 0.7])
+        for take in entry["ref_check"]["takes"]:
+            self.assertTrue(take["audio"].startswith("designed_voices/takes/"))
+            self.assertTrue(os.path.exists(os.path.join(root, take["audio"])))
+
+    def test_a_matching_new_clip_clears_an_open_check(self):
+        root, voice_config = self._saved_low_match_voice()
+        old_takes = [os.path.join(root, t["audio"]) for t in voice_config["МЕЕХАЛА"]["ref_check"]["takes"]]
+        good = os.path.join(root, "good.wav")
+        sf.write(good, np.full(2400, 500, dtype=np.int16), 24000)
+        with mock.patch.object(generate_personas, "_design_reference", lambda *a, **k: (good, "Зъясьте!", None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_personas._save_generated_preview(root, None, voice_config, "МЕЕХАЛА", "Girl, 6.", "Зъясьте!")
+        self.assertNotIn("ref_check", voice_config["МЕЕХАЛА"])
+        self.assertFalse(any(os.path.exists(p) for p in old_takes))
+
+    def test_fix_uses_the_chosen_take_and_text(self):
+        root, voice_config = self._saved_low_match_voice()
+        entry = voice_config["МЕЕХАЛА"]
+        take_files = [os.path.join(root, t["audio"]) for t in entry["ref_check"]["takes"]]
+        second = sf.read(take_files[1], dtype="int16")[0]
+        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=1, use="heard")
+        self.assertEqual(entry["ref_text"], "Здесь мама!")
+        self.assertNotIn("ref_check", entry)
+        self.assertTrue(np.array_equal(sf.read(os.path.join(root, entry["ref_audio"]), dtype="int16")[0], second))
+        self.assertFalse(any(os.path.exists(p) for p in take_files))
+        with open(os.path.join(root, "designed_voices", "manifest.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)[0]["sample_text"], "Здесь мама!")
+
+    def test_fix_with_the_script_text(self):
+        root, voice_config = self._saved_low_match_voice()
+        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
+        self.assertEqual(voice_config["МЕЕХАЛА"]["ref_text"], "Зъясьте, мама!")
+
+    def test_fix_is_refused_without_an_open_check_or_after_the_clip_changed(self):
+        root, voice_config = self._saved_low_match_voice()
+        with self.assertRaisesRegex(ValueError, "take"):
+            generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=5, use="script")
+        voice_config["МЕЕХАЛА"]["ref_audio"] = "clone_voices/other.wav"
+        with self.assertRaisesRegex(ValueError, "another clip"):
+            generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
+        with self.assertRaisesRegex(ValueError, "no text check"):
+            generate_personas.resolve_ref_check(root, {"A": {"type": "clone"}}, "A", take=0, use="script")
 
 
     def test_pick_ref_text_prefers_one_long_line(self):
@@ -762,6 +878,18 @@ class ClipCheckTests(unittest.TestCase):
             "В этом году луна будет светить в 426-й раз.", "В этом году Луна будет светить", "russian"))
         self.assertGreater(ref_check.text_match("Мне 30 лет.", "Мне тридцать лет.", "russian"), 0.95)
         self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
+
+    def test_text_match_scores_a_long_reference_text_by_its_differences(self):
+        # A child's lisp spelled out in the book; Whisper writes the words it hears in normal spelling.
+        expected = ("Зъясьте, мама! Укъяю козю, И ты? Ага… а баяська? Сьо такое взюсенний? Сьо, спьясиваю! Хм! "
+                    "Яя спит. Мама сисяс пьиет. Я озьна бить тут. Селий ень спи. Я тозе спая и не укьяя козек. "
+                    "Они убизяли. Йозовие. Хацю козю, Яя боеет? Я… я хацю укьясть козю сицяс! "
+                    "Пасиму у ниво язисованае лисо?")
+        heard = ("Здрасте, мама! Укьяй, указуй ты! Ага, обаясь-ка! Все такое взященний! Все, спиасиваю? Ммм, "
+                 "Яя спит! Мама сейчас спит! Я знабить тут, все ли ень спи! Я тоже спая и не укьяй, а козек! "
+                 "Они убежали, Ёзовье! Хачу козю, яя обаят! Я, я хочу китос козю сейчас! Пасиму, у него "
+                 "язисована Иллиса!")
+        self.assertGreater(ref_check.text_match(expected, heard, "russian"), 0.7)
 
 
     def test_speech_windows_cut_at_a_quiet_point(self):

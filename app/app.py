@@ -1062,6 +1062,32 @@ async def save_voice_config(config_data: Dict[str, VoiceConfigItem]):
 
     return {"status": "saved"}
 
+class RefCheckChoice(BaseModel):
+    take: int = 0                      # index into the voice's ref_check.takes (best first)
+    use: Literal["script", "heard"]    # reference text: the script text or what Whisper heard
+
+
+@app.post("/api/voices/{speaker}/ref_check")
+async def resolve_voice_ref_check(speaker: str, choice: RefCheckChoice):
+    """CLAUDE CODE: Fix window of a persona voice whose best take matched its text
+    below generate_personas.REF_MATCH_MIN: the chosen take becomes the reference
+    clip and the chosen text its reference text."""
+    from generate_personas import resolve_ref_check
+
+    voice_config = {}
+    if os.path.exists(VOICE_CONFIG_PATH):
+        with open(VOICE_CONFIG_PATH, "r", encoding="utf-8") as f:
+            voice_config = json.load(f)
+    if speaker not in voice_config:
+        raise HTTPException(status_code=404, detail=f"No voice settings for {speaker}")
+    try:
+        resolve_ref_check(ROOT_DIR, voice_config, speaker, choice.take, choice.use)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    atomic_json_write(voice_config, VOICE_CONFIG_PATH)
+    return {"status": "ok", "ref_text": voice_config[speaker]["ref_text"]}
+
+
 @app.get("/api/audiobook")
 async def get_audiobook():
     if not os.path.exists(AUDIOBOOK_PATH):

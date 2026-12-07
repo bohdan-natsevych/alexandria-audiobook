@@ -1162,6 +1162,35 @@
             </div>
         </div>
     </div>
+    <div class="modal fade" id="refCheckModal" tabindex="-1">
+        <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header py-2">
+                    <h6 class="modal-title" id="refCheckTitle">Check the reference clip</h6>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="small text-muted">What Whisper heard matched the script text below 80% in every take. Either the take says something else, or Whisper does not understand this voice (an accent or a lisp written out in the book). Listen, choose the take to use and the text that matches what it says, then click Approve.</p>
+                    <div id="refCheckTakes"></div>
+                    <div class="mt-2">
+                        <span class="fw-semibold small me-3">Reference text:</span>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input" type="radio" name="refCheckUse" id="refCheckUseScript" value="script" checked>
+                            <label class="form-check-label" for="refCheckUseScript">Script text</label>
+                        </div>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input" type="radio" name="refCheckUse" id="refCheckUseHeard" value="heard">
+                            <label class="form-check-label" for="refCheckUseHeard">What Whisper heard</label>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer py-2">
+                    <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+                    <button type="button" class="btn btn-success btn-sm" id="refCheckApprove">Approve</button>
+                </div>
+            </div>
+        </div>
+    </div>
     <style>
         .review-text { line-height: 1.9; }
         .review-word { padding: 1px 3px; border-radius: 3px; }
@@ -1766,6 +1795,7 @@
                         <div class="row">
                             <div class="col-md-3">
                                 <h5 class="card-title">${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
+                                ${openRefCheck(config) ? `<div class="mb-1"><span class="badge bg-warning text-dark" title="What Whisper heard in the reference clip matches its text only this well">Text match ${Math.round(config.ref_check.takes[0].match * 100)}%</span> <button class="btn btn-sm btn-warning py-0" onclick="showRefCheck(this)"><i class="fas fa-wrench"></i> Fix</button></div>` : ''}
                                 <div class="form-text small text-muted mt-1">Alias of:</div>
                                 <select class="form-select form-select-sm alias-select mt-1">
                                     <option value="">-- None --</option>
@@ -1928,6 +1958,7 @@
             } catch (e) { /* ignore if no adapters */ }
 
             const voices = await API.get('/api/voices');
+            window._voicesData = voices;
             // Cache simple names for alias dropdowns
             window._voicesNames = voices.map(v => v.name);
             const container = document.getElementById('voices-list');
@@ -3370,6 +3401,50 @@
             } catch (e) {
                 showToast('Upload failed: ' + e.message, 'error');
             }
+        };
+
+        // CLAUDE CODE: A persona voice whose best take matched its text below 80% keeps
+        // its takes (config.ref_check) until the user picks take and text in the Fix window.
+        // The check belongs to the clip it was made for; another clip on the card closes it.
+        function openRefCheck(config) {
+            const check = config && config.ref_check;
+            return !!(check && config.type === 'clone' && (check.takes || []).length && check.ref_audio === config.ref_audio);
+        }
+
+        window.showRefCheck = (btn) => {
+            const speaker = btn.closest('.voice-card').dataset.voice;
+            const voice = (window._voicesData || []).find(v => v.name === speaker);
+            const takes = voice.config.ref_check.takes;
+            document.getElementById('refCheckTitle').textContent = `Check the reference clip: ${speaker}`;
+            document.getElementById('refCheckTakes').innerHTML = takes.map((t, i) => `
+                <div class="border rounded p-2 mb-3">
+                    <div class="form-check">
+                        <input class="form-check-input" type="radio" name="refCheckTake" id="refCheckTake${i}" value="${i}" ${i === 0 ? 'checked' : ''}>
+                        <label class="form-check-label fw-semibold" for="refCheckTake${i}">Take ${i + 1}: text match ${Math.round(t.match * 100)}%${i === 0 ? ' (in use now)' : ''}</label>
+                    </div>
+                    <audio controls preload="none" class="w-100 my-2" src="/${escapeHtml(t.audio)}"></audio>
+                    <div class="row g-2 small">
+                        <div class="col-md-6"><div class="fw-semibold mb-1">Script text</div><div class="border rounded p-2">${escapeHtml(t.text)}</div></div>
+                        <div class="col-md-6"><div class="fw-semibold mb-1">What Whisper heard</div><div class="border rounded p-2">${escapeHtml(t.heard)}</div></div>
+                    </div>
+                </div>`).join('');
+            document.getElementById('refCheckUseScript').checked = true;
+            const modalEl = document.getElementById('refCheckModal');
+            const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+            modalEl.addEventListener('hidden.bs.modal', () => modalEl.querySelectorAll('audio').forEach(a => a.pause()), { once: true });
+            document.getElementById('refCheckApprove').onclick = async () => {
+                const take = parseInt(document.querySelector('input[name="refCheckTake"]:checked').value, 10);
+                const use = document.querySelector('input[name="refCheckUse"]:checked').value;
+                try {
+                    await API.post(`/api/voices/${encodeURIComponent(speaker)}/ref_check`, { take, use });
+                    modal.hide();
+                    showToast(`${speaker}: take ${take + 1} with the ${use === 'script' ? 'script text' : "text Whisper heard"} is now the reference.`, 'success');
+                    await loadVoices();
+                } catch (e) {
+                    showToast(`Could not apply the choice: ${e.message}`, 'error');
+                }
+            };
+            modal.show();
         };
 
         window.playCloneVoice = (btn) => {
