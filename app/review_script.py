@@ -11,7 +11,7 @@ from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
-from character_guide import guide_label_fixes
+from character_guide import guide_label_fixes, merge_name_forms
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
@@ -255,8 +255,11 @@ def _relevant_cast(batch, text, guide):
 def _load_review_sources():
     """(source chunks saved by generate_script, character guide) - either may be empty."""
     sources = _load_json(SCRIPT_SOURCES_PATH) or {}
-    guide = _load_json(GUIDE_PATH) or {}
-    return list(sources.get("chunks", [])), list(guide.get("guide", []))
+    guide = list((_load_json(GUIDE_PATH) or {}).get("guide", []))
+    # CLAUDE CODE: A guide saved before merge_name_forms existed can still list one person twice.
+    for old, new in merge_name_forms(guide).items():
+        print(f"Character guide: {old} is {new} (another form of the same name)")
+    return list(sources.get("chunks", [])), guide
 
 
 def review_problems(original_entries, corrected_entries):

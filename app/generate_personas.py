@@ -465,7 +465,12 @@ def load_character_guide(root):
     except (OSError, ValueError) as e:
         print(f"Warning: ignoring unreadable character guide ({e})")
         return {}
-    return {e["label"]: e for e in entries if isinstance(e, dict) and e.get("label")}
+    from character_guide import merge_name_forms
+    entries = [e for e in entries if isinstance(e, dict) and e.get("label")]
+    # CLAUDE CODE: A guide saved before merge_name_forms existed can still list one person twice.
+    for old, new in merge_name_forms(entries).items():
+        print(f"Character guide: {old} is {new} (another form of the same name)")
+    return {e["label"]: e for e in entries}
 
 
 def _guide_facts(guide, speaker):

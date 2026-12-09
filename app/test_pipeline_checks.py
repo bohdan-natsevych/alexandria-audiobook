@@ -249,6 +249,65 @@ class CharacterGuideTests(unittest.TestCase):
         self.assertEqual([g["label"] for g in guide], ["ЛЭНД"])
         self.assertEqual(saved["guide"], guide)
 
+    def test_entry_listed_among_another_entrys_names_is_merged_into_it(self):
+        guide = [{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик", "рыцарь"], "gender": "male",
+                  "about": "Knight of House Viridion."},
+                 {"label": "СЕВИК", "also_called": ["придворный"], "gender": "unknown",
+                  "about": "Courtier of ДЖАЯ."},
+                 {"label": "ДЖАЯ", "also_called": ["баронесса"], "gender": "female", "about": ""}]
+        merged = character_guide.merge_name_forms(guide)
+        self.assertEqual(merged, {"СЕВИК": "ДЕВРАМ СЕВИК"})
+        self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК", "ДЖАЯ"])
+        self.assertEqual(guide[0]["also_called"], ["Севик", "рыцарь", "придворный"])
+        self.assertEqual(guide[0]["about"], "Knight of House Viridion. Courtier of ДЖАЯ.")
+        self.assertEqual(character_guide.merge_name_forms(guide), {})
+
+    def test_similar_names_roles_and_descriptions_are_not_merged(self):
+        guide = [{"label": "ЯРИК", "also_called": ["Ярик Остиан"]},
+                 {"label": "ЯРИН", "also_called": ["сержант"]},
+                 {"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["кустодий"]},
+                 {"label": "РА ЭНДИМИОН", "also_called": ["кустодий"]},
+                 {"label": "КУСТОДИЙ", "also_called": []},
+                 {"label": "МЕЕХАЛА", "also_called": ["девочка"]},
+                 {"label": "ДЕВОЧКА", "also_called": []}]
+        # КУСТОДИЙ is a role two characters share; ДЕВОЧКА is a description, not a form of the name.
+        self.assertEqual(character_guide.merge_name_forms(guide), {})
+        self.assertEqual(len(guide), 7)
+
+    def test_two_entries_for_one_person_in_one_reply_become_one(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "character_guide.json")
+        reply = ('[{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"], "gender": "male", "about": "Knight."},'
+                 ' {"label": "СЕВИК", "also_called": ["придворный"], "gender": "male", "about": "Courtier."}]')
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+            guide = character_guide.build_character_guide(
+                FakeClient(lambda m: (reply, "stop")), "m", "Деврам Севик пришёл.",
+                generate_script.split_into_chunks, generate_script.clean_json_string)
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК"])
+        self.assertEqual(saved["guide"], guide)
+
+    def test_saved_guide_with_two_entries_for_one_person_is_merged_when_used(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "character_guide.json")
+        book = "Деврам Севик пришёл."
+        guide = [{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"], "gender": "male", "about": "Knight."},
+                 {"label": "СЕВИК", "also_called": [], "gender": "male", "about": "Courtier."}]
+        sections = generate_script.split_into_chunks(book, max_size=len(book) + 2000)
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+            character_guide._save_progress(character_guide._fingerprint(book, 110000, "m", 8192),
+                                           len(sections), len(sections), guide)
+            built = character_guide.build_character_guide(
+                FakeClient(lambda m: self.fail("a saved guide needs no LLM call")), "m", book,
+                generate_script.split_into_chunks, generate_script.clean_json_string)
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([g["label"] for g in built], ["ДЕВРАМ СЕВИК"])
+        self.assertEqual(saved["guide"], built)
+
 
 class ReviewTests(unittest.TestCase):
     def test_batches_stop_at_structure_records(self):
@@ -270,6 +329,19 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("КЕННЕТ", evidence)
         self.assertNotIn("ANNA", evidence)
         self.assertEqual(review_script.source_evidence([dict(batch[0], src=0)], sources, guide), "")
+
+    def test_saved_guide_entries_for_one_person_are_merged_for_the_review(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "character_guide.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"guide": [{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"]},
+                                 {"label": "СЕВИК", "also_called": []}]}, f, ensure_ascii=False)
+        with mock.patch.object(review_script, "GUIDE_PATH", path), \
+                mock.patch.object(review_script, "SCRIPT_SOURCES_PATH", os.path.join(tmp, "none.json")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, guide = review_script._load_review_sources()
+        self.assertEqual([g["label"] for g in guide], ["ДЕВРАМ СЕВИК"])
 
     def test_reply_with_other_words_is_rejected(self):
         original = _entries("Kenneth looked at the valley and smiled.")
@@ -313,6 +385,19 @@ class PersonaTests(unittest.TestCase):
         aliases = generate_personas.guide_aliases(list(script_speakers), script_speakers, guide)
         # A role word, an ambiguous name and a non-speaking target stay separate.
         self.assertEqual(aliases, {"ВАЛЬДОР": "КОНСТАНТИН ВАЛЬДОР"})
+
+    def test_saved_guide_entries_for_one_person_are_merged_and_the_short_label_aliased(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        with open(os.path.join(tmp, "character_guide.json"), "w", encoding="utf-8") as f:
+            json.dump({"guide": [{"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"]},
+                                 {"label": "СЕВИК", "also_called": ["придворный"]}]}, f, ensure_ascii=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            guide = generate_personas.load_character_guide(tmp)
+        self.assertEqual(list(guide), ["ДЕВРАМ СЕВИК"])
+        speakers = {"ДЕВРАМ СЕВИК": [], "СЕВИК": []}
+        self.assertEqual(generate_personas.guide_aliases(list(speakers), speakers, guide),
+                         {"СЕВИК": "ДЕВРАМ СЕВИК"})
 
     def test_guide_alias_cleared_in_the_voices_tab_stays_cleared(self):
         guide = {"АРХАН ЛЭНД": {"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"]},

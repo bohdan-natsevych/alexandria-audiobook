@@ -37,6 +37,7 @@ Do NOT repeat characters that stay the same. If nothing changes, return [].
 - "also_called": other ways the text refers to this person, copied exactly as written in the book: full names, surnames, titles, ranks, roles, nicknames, descriptions (e.g. "лейтенант", "девочка", "малышка"). Only words that really refer to this person.
 - "about": at most 15 English words: role, relationships, traits that help recognise who is speaking. Refer to other characters by their labels.
 - "replaces": labels from the CURRENT GUIDE that turn out to be this same person, e.g. when the text shows that ДЕВОЧКА is МЕЕХАЛА, return МЕЕХАЛА with "replaces": ["ДЕВОЧКА"]. Leave it out otherwise.
+- One person never gets two entries. When a short and a full form of a name (СЕВИК / ДЕВРАМ СЕВИК) refer to the same person, give one entry with the other forms in "also_called", and if the CURRENT GUIDE already has another form as a label, list that label in "replaces".
 - Do not include the narrator.
 
 CURRENT GUIDE:
@@ -187,10 +188,13 @@ def build_character_guide(client, model_name, book_content, split_into_chunks, c
     """Return the character guide (list of dicts), building or resuming it as needed."""
     guide = _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
                            section_chars, max_tokens, max_retries)
+    merged = merge_name_forms(guide)
+    for old, new in merged.items():
+        print(f"Character guide: {old} merged into {new} (another form of the same name)")
     renamed = prefer_common_names(guide, book_content)
     for old, new in renamed.items():
         print(f"Character guide: label {old} -> {new} (the book uses the short name more often)")
-    if renamed:
+    if merged or renamed:
         with open(GUIDE_PATH, "r", encoding="utf-8") as f:
             saved = json.load(f)
         _save_progress(saved["fingerprint"], saved["sections_done"], saved["total_sections"], guide)
@@ -271,6 +275,9 @@ def _read_sections(client, model_name, book_content, split_into_chunks, clean_js
                 f"Script again to retry from section {i}. If it keeps failing, lower Character Guide "
                 f"Section in Setup -> Prompt Settings, or set it to 0 to write the script without a guide.")
         guide, counts = _merge_changes(guide, changes)
+        # CLAUDE CODE: Merged before the next section, so its prompt shows one entry per person.
+        for old, new in merge_name_forms(guide).items():
+            print(f"  {old} merged into {new} (another form of the same name)")
         print(f"  Section {i}: {counts['new']} new, {counts['updated']} updated, "
               f"{counts['merged']} merged into a named character; guide now has {len(guide)}.")
         _save_progress(fingerprint, i, len(sections), guide)
@@ -291,6 +298,45 @@ def format_guide_for_chunk(guide):
             text += f" — {e['about']}"
         lines.append(text)
     return "\n".join(lines)
+
+
+def merge_name_forms(guide):
+    """Fold an entry into the one character that lists its label among its names
+    when the label is a form of that character's name (СЕВИК into ДЕВРАМ СЕВИК,
+    whose "also called" has "Севик"). In place; returns {folded label: kept label}.
+
+    The guide LLM can only merge through "replaces", which names entries of the
+    current guide, so two entries made in one reply, or a missed "replaces",
+    leave one person under two labels and two voices. A role shared by several
+    characters or a description ("девочка") is not a form of the name and stays.
+    """
+    merged = {}
+    folded = True
+    while folded:
+        folded = False
+        for entry in guide:
+            key = words(entry["label"])
+            owners = [o for o in guide if o is not entry
+                      and any(words(name) == key for name in o.get("also_called", []))]
+            if len(owners) != 1:
+                continue
+            owner = owners[0]
+            own, other = set(key), set(words(owner["label"]))
+            if not (own < other or own > other):
+                continue
+            _add_aliases(owner, entry.get("also_called", [])
+                         + [" ".join(t.capitalize() for t in entry["label"].split())])
+            if owner.get("gender", "unknown") == "unknown" and entry.get("gender"):
+                owner["gender"] = entry["gender"]
+            about = entry.get("about", "").strip()
+            if about and about not in owner.get("about", ""):
+                kept = owner.get("about", "").strip()
+                owner["about"] = f"{kept}{'' if kept.endswith(('.', '!', '?')) else '.'} {about}" if kept else about
+            guide.remove(entry)
+            merged[entry["label"]] = owner["label"]
+            folded = True
+            break
+    return merged
 
 
 def guide_label_for(speaker, guide):
