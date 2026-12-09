@@ -99,7 +99,7 @@ FIXES TO APPLY:
    - an attribution next to the line names the speaker ("said Anna", "отозвался Вархенн", "she replied" with only one woman present);
    - in DIALOGUE DASH or quoted dialogue without attribution, turns usually alternate between the people talking; follow the alternation from the SOURCE TEXT BEFORE THE BATCH;
    - a line that addresses someone by name or title is not spoken by that person;
-   - use the labels from the CHARACTER GUIDE; a role or rank ("лейтенант", "the captain") means the guide character listed with that name only if the scene supports it.
+   - use the labels from the CHARACTER GUIDE: if an entry's speaker is the right person but written as another of their names (e.g. a surname instead of the guide label), change it to the guide label. A role or rank ("лейтенант", "the captain") means the guide character listed with that name only if the scene supports it.
    Change only "speaker" (and the instruct if it no longer fits the new speaker). If the source does not make the speaker clear, keep the existing label.
 ---SEPARATOR---
 {context}

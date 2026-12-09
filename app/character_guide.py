@@ -18,6 +18,8 @@ import re
 
 import openai
 
+from script_check import words
+
 GUIDE_PATH = os.path.join("..", "character_guide.json")
 
 GUIDE_PROMPT = """You are preparing a character guide that will help turn a book into an audiobook script.
@@ -183,6 +185,21 @@ def _merge_changes(guide, changes):
 def build_character_guide(client, model_name, book_content, split_into_chunks, clean_json_string,
                           section_chars=110000, max_tokens=8192, max_retries=2):
     """Return the character guide (list of dicts), building or resuming it as needed."""
+    guide = _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
+                           section_chars, max_tokens, max_retries)
+    renamed = prefer_common_names(guide, book_content)
+    for old, new in renamed.items():
+        print(f"Character guide: label {old} -> {new} (the book uses the short name more often)")
+    if renamed:
+        with open(GUIDE_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        _save_progress(saved["fingerprint"], saved["sections_done"], saved["total_sections"], guide)
+    return guide
+
+
+def _read_sections(client, model_name, book_content, split_into_chunks, clean_json_string,
+                   section_chars, max_tokens, max_retries):
+    """The guide from the LLM's reading of the book section by section, resumed from saved progress."""
     # Balanced sections: e.g. a 150k-char book with 110k sections gives 2 x ~75k, not 110k + 40k.
     n_sections = max(1, math.ceil(len(book_content) / section_chars))
     sections = split_into_chunks(book_content, max_size=math.ceil(len(book_content) / n_sections) + 2000)
@@ -274,3 +291,97 @@ def format_guide_for_chunk(guide):
             text += f" — {e['about']}"
         lines.append(text)
     return "\n".join(lines)
+
+
+def guide_label_for(speaker, guide):
+    """The guide label that `speaker` is another form of the name of, or None.
+
+    Only a name form is resolved: the guide lists `speaker` among the names of
+    exactly one character, and one of the two labels contains the other's words
+    (ВАЛЬДОР / КОНСТАНТИН ВАЛЬДОР either way). Roles, nicknames and descriptions
+    can mean different people in different scenes, so they are left to the LLM.
+    """
+    key = words(speaker)
+    if not key or speaker == "NARRATOR" or any(e["label"] == speaker for e in guide or []):
+        return None
+    matches = [e["label"] for e in guide or []
+               if any(words(name) == key for name in e.get("also_called", []))]
+    if len(matches) != 1:
+        return None
+    own, label = set(key), set(words(matches[0]))
+    return matches[0] if own < label or own > label else None
+
+
+def guide_label_fixes(entries, guide):
+    """Replace speaker labels that are another form of a guide label's name
+    (guide_label_for) with that label, in place. Returns {old: new}."""
+    fixed = {}
+    for entry in entries:
+        speaker = entry.get("speaker")
+        label = fixed.get(speaker) or guide_label_for(speaker, guide)
+        if label:
+            entry["speaker"] = label
+            fixed[speaker] = label
+    return fixed
+
+
+# CLAUDE CODE: Russian names are inflected ("Вальдор" -> "Вальдора", "Вальдором"),
+# so a name word of 4+ letters matches a book word that starts with it minus its
+# last two letters (at least 4) and is at most 3 letters longer.
+def _name_word_matches(book_word, name_word):
+    stem = name_word[:max(4, len(name_word) - 2)]
+    return book_word.startswith(stem) and len(book_word) <= len(name_word) + 3
+
+
+def _count_name(book_words, name_words):
+    n = len(name_words)
+    return sum(1 for i in range(len(book_words) - n + 1)
+               if all(_name_word_matches(book_words[i + k], name_words[k]) for k in range(n)))
+
+
+def prefer_common_names(guide, book_content):
+    """Make a full-name label the part of it the book uses more often on its own,
+    e.g. КОНСТАНТИН ВАЛЬДОР -> ВАЛЬДОР when the text mostly says "Вальдор", so
+    the label matches the text the script LLM reads. In place; returns {old: new}.
+
+    The short name must be in the character's "also called" list, be made of
+    words of the label of 4+ letters, and be no other character's label or name.
+    """
+    book_words = words(book_content)
+    renamed = {}
+    for entry in guide:
+        label = entry["label"]
+        tokens = label.split()
+        if len(tokens) < 2:
+            continue
+        label_words = set(words(label))
+        others = [e for e in guide if e is not entry]
+        full_count = _count_name(book_words, words(label))
+        best, best_count = None, full_count
+        for name in entry.get("also_called", []):
+            name_words = words(name)
+            if (not name_words or not set(name_words) < label_words
+                    or any(len(w) < 4 for w in name_words)
+                    or any(words(n) == name_words for e in others
+                           for n in [e["label"]] + e.get("also_called", []))):
+                continue
+            short = " ".join(t for t in tokens if set(words(t)) <= set(name_words))
+            if words(short) != name_words:
+                continue
+            # Every full-name occurrence also contains the short name.
+            alone = _count_name(book_words, name_words) - full_count
+            if alone > best_count:
+                best, best_count = short, alone
+        if best:
+            renamed[label] = best
+    for entry in guide:
+        if entry["label"] in renamed:
+            old = entry["label"]
+            entry["label"] = renamed[old]
+            entry["also_called"] = [n for n in entry.get("also_called", []) if n.upper() != entry["label"]]
+            _add_aliases(entry, [" ".join(t.capitalize() for t in old.split())])
+    for entry in guide:
+        for old, new in renamed.items():
+            if old in entry.get("about", ""):
+                entry["about"] = entry["about"].replace(old, new)
+    return renamed

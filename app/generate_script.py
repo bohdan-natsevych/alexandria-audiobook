@@ -7,6 +7,7 @@ import hashlib
 from openai import OpenAI
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 from book_structure import HEADING, SCENE_BREAK, is_structure, split_book, structure_entry
+from character_guide import guide_label_fixes
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 
 # Cap for single-speaker mode: entries at this size pass through
@@ -713,6 +714,8 @@ def main():
             known_labels.update(g["label"] for g in character_guide or [])
             for old, new in fix_mixed_script_speakers(entries, known_labels).items():
                 print(f"  Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
+            for old, new in guide_label_fixes(entries, character_guide).items():
+                print(f"  Speaker label {old} -> {new} (character guide)")
             print(f"  Got {len(entries)} entries")
             for entry in entries:
                 entry["src"] = chunk_num - 1

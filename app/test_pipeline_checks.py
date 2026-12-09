@@ -205,6 +205,50 @@ class CharacterGuideTests(unittest.TestCase):
             guide = character_guide.build_character_guide(good, "m", *args)
         self.assertEqual((good.calls, [g["label"] for g in guide]), (1, ["ANNA"]))
 
+    def test_other_forms_of_a_guide_name_get_the_guide_label(self):
+        guide = [{"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор", "капитан-генерал", "кустодий"]},
+                 {"label": "ЛЭНД", "also_called": ["Архан Лэнд"]},
+                 {"label": "РА ЭНДИМИОН", "also_called": ["кустодий"]}]
+        entries = [{"speaker": s} for s in ("ВАЛЬДОР", "АРХАН ЛЭНД", "КАПИТАН-ГЕНЕРАЛ", "КУСТОДИЙ",
+                                            "ЗАГРЕЙ", "NARRATOR", "ВАЛЬДОР")]
+        fixed = character_guide.guide_label_fixes(entries, guide)
+        self.assertEqual(fixed, {"ВАЛЬДОР": "КОНСТАНТИН ВАЛЬДОР", "АРХАН ЛЭНД": "ЛЭНД"})
+        # A title, an ambiguous name and a name not in the guide are left to the LLM.
+        self.assertEqual([e["speaker"] for e in entries],
+                         ["КОНСТАНТИН ВАЛЬДОР", "ЛЭНД", "КАПИТАН-ГЕНЕРАЛ", "КУСТОДИЙ", "ЗАГРЕЙ",
+                          "NARRATOR", "КОНСТАНТИН ВАЛЬДОР"])
+
+    def test_full_name_label_becomes_the_name_the_book_uses_more(self):
+        book = ("Константин Вальдор вошёл. " + "Вальдор кивнул. Вальдору ответили. " * 2
+                + "Ра Эндимион молчал. Ра ждал. Ра смотрел. "
+                + "Архан Лэнд пришёл. Лэнд сел. Лэнда звали. Севик пел. Севик пел. Деврам Севик ушёл. ")
+        guide = [{"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор", "кустодий"], "about": "Guard."},
+                 {"label": "РА ЭНДИМИОН", "also_called": ["Ра"], "about": "Serves КОНСТАНТИН ВАЛЬДОР."},
+                 {"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"], "about": ""},
+                 {"label": "ДЕВРАМ СЕВИК", "also_called": ["Севик"], "about": ""},
+                 {"label": "СЕВИК", "also_called": ["герольд"], "about": ""}]
+        renamed = character_guide.prefer_common_names(guide, book)
+        # "Ра" is too short to count reliably; СЕВИК is another character's label.
+        self.assertEqual(renamed, {"КОНСТАНТИН ВАЛЬДОР": "ВАЛЬДОР", "АРХАН ЛЭНД": "ЛЭНД"})
+        self.assertEqual(guide[0]["also_called"], ["кустодий", "Константин Вальдор"])
+        self.assertEqual(guide[1]["about"], "Serves ВАЛЬДОР.")
+        self.assertEqual(character_guide.prefer_common_names(guide, book), {})
+
+    def test_renamed_labels_are_saved_with_the_guide(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "character_guide.json")
+        book = "Архан Лэнд пришёл. Лэнд сел. Лэнд встал. "
+        reply = '[{"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"], "gender": "male"}]'
+        with mock.patch.object(character_guide, "GUIDE_PATH", path), contextlib.redirect_stdout(io.StringIO()):
+            guide = character_guide.build_character_guide(
+                FakeClient(lambda m: (reply, "stop")), "m", book,
+                generate_script.split_into_chunks, generate_script.clean_json_string)
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual([g["label"] for g in guide], ["ЛЭНД"])
+        self.assertEqual(saved["guide"], guide)
+
 
 class ReviewTests(unittest.TestCase):
     def test_batches_stop_at_structure_records(self):
@@ -257,6 +301,44 @@ class PersonaTests(unittest.TestCase):
                  "VEL": {"label": "VEL", "also_called": ["sergeant", "lieutenant"]}}
         found = generate_personas.same_person_candidates(["LIEUTENANT", "SERGEANT", "KENNETH", "NARRATOR"], guide)
         self.assertEqual(found, {"LIEUTENANT": ["KENNETH", "VEL"], "SERGEANT": ["VEL"]})
+
+    def test_short_form_of_a_speaking_full_label_becomes_an_alias(self):
+        guide = {"КОНСТАНТИН ВАЛЬДОР": {"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор", "кустодий"]},
+                 "РА ЭНДИМИОН": {"label": "РА ЭНДИМИОН", "also_called": ["кустодий"]},
+                 "ИЕРОНИМА": {"label": "ИЕРОНИМА", "also_called": ["архимандрит"]},
+                 "KRRJ-1211": {"label": "KRRJ-1211", "also_called": ["KRRJ-1211 (F)"]},
+                 "ИЛЬМАРИЙ НОВ": {"label": "ИЛЬМАРИЙ НОВ", "also_called": ["Нов"]}}
+        script_speakers = {"КОНСТАНТИН ВАЛЬДОР": [], "ВАЛЬДОР": [], "КУСТОДИЙ": [], "ИЕРОНИМА": [],
+                           "АРХИМАНДРИТ": [], "KRRJ-1211 (F)": [], "НОВ": []}
+        aliases = generate_personas.guide_aliases(list(script_speakers), script_speakers, guide)
+        # A role word, an ambiguous name and a non-speaking target stay separate.
+        self.assertEqual(aliases, {"ВАЛЬДОР": "КОНСТАНТИН ВАЛЬДОР"})
+
+    def test_guide_alias_cleared_in_the_voices_tab_stays_cleared(self):
+        guide = {"АРХАН ЛЭНД": {"label": "АРХАН ЛЭНД", "also_called": ["Лэнд"]},
+                 "КЕРИЯ КАСРИН": {"label": "КЕРИЯ КАСРИН", "also_called": ["Керия"]},
+                 "КОНСТАНТИН ВАЛЬДОР": {"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор"]}}
+        speakers = ["АРХАН ЛЭНД", "ЛЭНД", "КЕРИЯ КАСРИН", "КЕРИЯ", "КОНСТАНТИН ВАЛЬДОР", "ВАЛЬДОР"]
+        voice_config = {"КЕРИЯ": {"type": "clone", "alias_source": "guide"},
+                        "ВАЛЬДОР": {"alias_of": "КЕРИЯ КАСРИН", "alias_source": "guide"}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            remaining, aliased = generate_personas.apply_guide_aliases(
+                list(speakers), {s: [] for s in speakers}, voice_config, guide)
+        self.assertEqual(aliased, {"ЛЭНД": "АРХАН ЛЭНД"})
+        self.assertEqual(voice_config["ЛЭНД"], {"alias_of": "АРХАН ЛЭНД", "alias_source": "guide"})
+        # КЕРИЯ's alias was cleared: it gets a persona. ВАЛЬДОР's was changed: it is kept.
+        self.assertEqual(remaining, ["АРХАН ЛЭНД", "КЕРИЯ КАСРИН", "КЕРИЯ", "КОНСТАНТИН ВАЛЬДОР"])
+        self.assertEqual(voice_config["ВАЛЬДОР"]["alias_of"], "КЕРИЯ КАСРИН")
+
+    def test_guide_names_of_characters_who_never_speak_are_not_reported(self):
+        guide = {"ИЕРОНИМА": {"label": "ИЕРОНИМА", "also_called": ["архимандрит"]},
+                 "ИЛЬМАРИЙ НОВ": {"label": "ИЛЬМАРИЙ НОВ", "also_called": ["Пёс войны"]}}
+        script_speakers = {"ИЕРОНИМА": [], "АРХИМАНДРИТ": [], "ПЁС ВОЙНЫ": []}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            generate_personas.report_same_person_candidates(list(script_speakers), script_speakers, guide)
+        self.assertIn("АРХИМАНДРИТ", out.getvalue())
+        self.assertNotIn("ПЁС ВОЙНЫ", out.getvalue())
 
     def test_guide_facts_reach_the_compile_prompt(self):
         prompt = generate_personas._compile_character_prompt(

@@ -11,6 +11,7 @@ from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
+from character_guide import guide_label_fixes
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
@@ -550,6 +551,10 @@ def main():
     # Runs before narrator merging, which only merges entries labelled NARRATOR.
     for old, new in fix_mixed_script_speakers(output).items():
         print(f"Fixed mixed-alphabet speaker label: {old!r} -> {new!r}")
+    # CLAUDE CODE: The review can bring back another form of a guide name, and
+    # this also repairs scripts generated before generate_script fixed them.
+    for old, new in guide_label_fixes(output, guide).items():
+        print(f"Speaker label {old} -> {new} (character guide)")
 
     # Post-processing: merge consecutive NARRATOR entries with same instruct
     narrator_merges = 0

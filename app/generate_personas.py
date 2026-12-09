@@ -493,12 +493,52 @@ def same_person_candidates(speakers, guide):
     return found
 
 
-def report_same_person_candidates(speakers, guide):
-    """Print speakers that may be another character under a second label.
+def guide_aliases(speakers, script_speakers, guide):
+    """{speaker: guide label} for speakers that are another form of a guide
+    character's name (character_guide.guide_label_for, e.g. ВАЛЬДОР for
+    КОНСТАНТИН ВАЛЬДОР) when that label speaks in the script too. Scripts
+    written or reviewed since generate_script and review_script apply the
+    same rule have none."""
+    from character_guide import guide_label_for
+    entries = list(guide.values())
+    aliases = {}
+    for speaker in speakers:
+        if speaker.upper() in _NARRATOR_LABELS:
+            continue
+        label = guide_label_for(speaker, entries)
+        if label and label in script_speakers:
+            aliases[speaker] = label
+    return aliases
 
-    Nothing is merged automatically: a rank or role can name different people
-    in different scenes, so the user decides in the Voices tab (Alias)."""
+
+def apply_guide_aliases(selected_speakers, script_speakers, voice_config, guide):
+    """Set alias_of for selected speakers that are another form of a speaking
+    guide character's name (guide_aliases), in voice_config.
+
+    Returns (speakers that still need a persona, {speaker: label} newly aliased).
+    alias_source marks such an alias and stays when the Voices tab clears or
+    changes alias_of, so later runs keep that choice: no persona while an alias
+    is set, a persona once it is cleared."""
+    decided = {s for s in selected_speakers if voice_config.get(s, {}).get("alias_source") == "guide"}
+    auto_aliases = guide_aliases([s for s in selected_speakers if s not in decided], script_speakers, guide)
+    for speaker, label in auto_aliases.items():
+        voice_config[speaker] = dict(voice_config.get(speaker, {}), alias_of=label, alias_source="guide")
+        print(f"Alias: {speaker} -> {label} (the character guide lists '{speaker.lower()}' "
+              f"among {label}'s names).")
+    remaining = [s for s in selected_speakers if s not in auto_aliases
+                 and not (s in decided and voice_config[s].get("alias_of"))]
+    return remaining, auto_aliases
+
+
+def report_same_person_candidates(speakers, script_speakers, guide):
+    """Print speakers that may be another speaking character under a second label.
+
+    These are not merged: a rank or role can name different people in different
+    scenes, so the user decides in the Voices tab (Alias). Short forms of a
+    full name are merged before this (guide_aliases)."""
     for speaker, labels in same_person_candidates(speakers, guide).items():
+        if not any(label in script_speakers for label in labels):
+            continue
         if len(labels) == 1:
             print(f"Check: speaker {speaker} may be {labels[0]} (the character guide lists "
                   f"'{speaker.lower()}' among {labels[0]}'s names). If it is, set {speaker}'s Alias to "
@@ -1284,6 +1324,14 @@ def main():
         allow = {s.strip() for s in args.speakers.split(",") if s.strip()}
         selected_speakers = [s for s in selected_speakers if s in allow]
 
+    guide = load_character_guide(root) if selected_speakers else {}
+    if guide:
+        print(f"Using the character guide ({len(guide)} characters) for persona facts.")
+        selected_speakers, auto_aliases = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
+        if auto_aliases:
+            _atomic_json_write(voice_config, voice_config_path)
+        report_same_person_candidates(selected_speakers, samples, guide)
+
     if not selected_speakers:
         print("No speakers to process.")
         return
@@ -1296,11 +1344,6 @@ def main():
     except DesignError as e:
         print(f"ERROR: {e}")
         sys.exit(1)
-
-    guide = load_character_guide(root)
-    if guide:
-        print(f"Using the character guide ({len(guide)} characters) for persona facts.")
-        report_same_person_candidates(selected_speakers, guide)
 
     max_tokens = int(config.get("generation", {}).get("max_tokens", 8192))
     # CLAUDE CODE: A third-person narrator has no age or gender in the text, so an
