@@ -14,7 +14,7 @@ from openai import OpenAI
 import soundfile as sf
 
 from tts import TTSEngine, sanitize_filename
-from utils import atomic_json_write as _atomic_json_write
+from utils import atomic_json_write as _atomic_json_write, load_speaker_lines
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
 
 PERSONA_PROGRESS_FILE = "persona_progress.json"
@@ -1321,16 +1321,14 @@ def main():
     args = parser.parse_args()
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    script_path = os.path.join(root, "annotated_script.json")
     voice_config_path = os.path.join(root, "voice_config.json")
     app_config_path = os.environ.get("ALEXANDRIA_CONFIG_PATH", os.path.join(os.path.dirname(__file__), "config.json"))
 
-    if not os.path.exists(script_path):
-        print(f"Error: {script_path} not found. Generate script first.")
+    # CLAUDE CODE: The Editor's lines, so speakers relabelled there get voices.
+    script = load_speaker_lines(root)
+    if not script:
+        print("Error: no script lines in chunks.json or annotated_script.json. Generate script first.")
         sys.exit(1)
-
-    with open(script_path, "r", encoding="utf-8") as f:
-        script = json.load(f)
 
     # Collect sample lines per speaker + first-appearance narrator context
     samples = {}

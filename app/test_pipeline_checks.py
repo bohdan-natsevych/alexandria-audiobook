@@ -33,6 +33,7 @@ import review_script
 import ru_stress
 import speaker_checks
 import tts
+import utils
 from book_structure import HEADING, SCENE_BREAK, split_book, structure_entry
 import script_check
 from script_check import carry_field, coverage_problems, entry_problems, locate_passage
@@ -598,6 +599,40 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in seen[1]], ["system", "user", "assistant", "user"])
         self.assertIn("КЕННЕТ", seen[1][2]["content"])
         self.assertIn("repeated, moved or invented", seen[1][3]["content"])
+
+
+class SpeakerLinesTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def _write(self, name, data):
+        with open(os.path.join(self.root, name), "w", encoding="utf-8") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+
+    def test_editor_lines_win_over_the_generated_script(self):
+        self._write("annotated_script.json", [{"speaker": "NARRATOR", "text": "Он сказал.", "src": 0},
+                                              {"speaker": "NARRATOR", "text": "– Пора.", "src": 0}])
+        self._write("chunks.json", [{"speaker": "NARRATOR", "text": "Он сказал.", "uid": "a", "id": 0,
+                                     "status": "done", "audio_path": "voicelines/a.wav"},
+                                    {"speaker": "ВАЛЬДОР", "text": "– Пора.", "uid": "b", "id": 1,
+                                     "status": "pending", "audio_path": None}])
+        self.assertEqual(utils.load_speaker_lines(self.root),
+                         [{"speaker": "NARRATOR", "text": "Он сказал."}, {"speaker": "ВАЛЬДОР", "text": "– Пора."}])
+
+    def test_generated_script_is_used_until_the_editor_has_lines(self):
+        self._write("annotated_script.json", [{"type": "NARRATOR", "text": "Он сказал.", "structure": "heading"}])
+        for chunks in (None, "[]", "{broken"):
+            with self.subTest(chunks=chunks):
+                path = os.path.join(self.root, "chunks.json")
+                if os.path.exists(path):
+                    os.remove(path)
+                if chunks is not None:
+                    self._write("chunks.json", chunks)
+                self.assertEqual(utils.load_speaker_lines(self.root), [{"speaker": "NARRATOR", "text": "Он сказал."}])
+
+    def test_no_script_gives_no_lines(self):
+        self.assertEqual(utils.load_speaker_lines(self.root), [])
 
 
 class PersonaTests(unittest.TestCase):

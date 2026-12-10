@@ -109,6 +109,28 @@ def fix_mixed_script_speakers(entries, extra_known_labels=()):
     return renamed
 
 
+def load_speaker_lines(root_dir):
+    """[{"speaker", "text"}] of every script line: from chunks.json (the Editor's
+    lines, with its relabels and edits) when it has lines, else from
+    annotated_script.json; [] when neither does.
+
+    Script generation, review and script loading delete chunks.json, so it is
+    never older than annotated_script.json. Only speaker and text are returned,
+    so a value derived from the lines stays the same while clips render.
+    """
+    for name in ("chunks.json", "annotated_script.json"):
+        try:
+            with open(os.path.join(root_dir, name), encoding="utf-8") as f:
+                entries = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(entries, list) and entries:
+            return [{"speaker": str(e.get("speaker") or e.get("type") or "").strip(),
+                     "text": str(e.get("text") or "")}
+                    for e in entries if isinstance(e, dict)]
+    return []
+
+
 # CLAUDE CODE: ESpeech (F5-TTS) keeps only the first 12 s of a reference clip
 # but all of its ref_text, so with a longer clip it speaks the cut-off end of
 # ref_text instead of the requested text.

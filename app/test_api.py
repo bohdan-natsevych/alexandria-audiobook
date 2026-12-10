@@ -531,6 +531,14 @@ def test_get_voices():
     data = r.json()
     if not isinstance(data, list):
         raise TestFailure(f"Expected list, got {type(data).__name__}")
+    # CLAUDE CODE: The voice cards are the speakers of the Editor's lines.
+    chunks = get("/api/chunks").json()
+    if isinstance(chunks, list) and chunks:
+        speakers = {(c.get("speaker") or "").strip() for c in chunks} - {""}
+        names = {v["name"] for v in data}
+        if names != speakers:
+            raise TestFailure(f"Voices differ from the Editor's speakers: only voices {sorted(names - speakers)}, "
+                              f"only Editor {sorted(speakers - names)}")
 
 
 def test_save_voice_config():

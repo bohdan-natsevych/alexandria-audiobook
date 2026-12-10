@@ -17,7 +17,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import atomic_json_write
+from utils import atomic_json_write, load_speaker_lines
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 
@@ -965,20 +965,9 @@ async def get_status(task_name: str):
 
 @app.get("/api/voices")
 async def get_voices():
-    # Parse voices directly from the current script (no stale cache)
-    voices_list = []
-    if os.path.exists(SCRIPT_PATH):
-        try:
-            with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
-                script_data = json.load(f)
-            voices_set = set()
-            for entry in script_data:
-                speaker = (entry.get("speaker") or entry.get("type") or "").strip()
-                if speaker:
-                    voices_set.add(speaker)
-            voices_list = sorted(voices_set)
-        except (json.JSONDecodeError, ValueError):
-            pass
+    # CLAUDE CODE: Speakers of the Editor's lines (chunks.json), so a speaker
+    # relabelled or added there gets a voice card.
+    voices_list = sorted({line["speaker"] for line in load_speaker_lines(ROOT_DIR) if line["speaker"]})
 
     if not voices_list:
         return []
@@ -1010,7 +999,7 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     """Generate LLM-derived voice persona descriptions and VoiceDesign previews.
 
     This runs `app/generate_personas.py` which:
-    - reads `annotated_script.json`,
+    - reads the script lines (`chunks.json`, else `annotated_script.json`),
     - asks the configured LLM to produce a short `description` and `ref_text` for each character,
     - uses the VoiceDesign model to synthesize a preview and saves it,
     - updates `voice_config.json` with a clone-style reference for each character.
