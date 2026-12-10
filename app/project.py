@@ -1333,13 +1333,15 @@ class ProjectManager:
         Returns first_pass's results plus "check_failed": row ids of lines that
         still fail after the last retry.
         """
+        # CLAUDE CODE: Taken before the first pass: rows inserted or deleted in the
+        # Editor during the render shift row positions, not uids.
+        chunks = self.load_chunks()
+        uids = {chunks[i]["uid"] for i in indices if 0 <= i < len(chunks)}
         results = first_pass(indices)
         results["check_failed"] = []
         if not self._checks_enabled():
             return results
         passes = max(0, int(self._load_tts_config().get("check_retry_passes", 3)))
-        chunks = self.load_chunks()
-        uids = {chunks[i]["uid"] for i in indices if 0 <= i < len(chunks)}
         for n in range(1, passes + 2):
             log("Waiting for clip checks...")
             if not self._wait_for_checks(cancel_check):

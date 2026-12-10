@@ -1562,6 +1562,20 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
 
+    def test_retry_follows_the_line_when_a_row_is_deleted_during_the_render(self):
+        self.bad_checks_left = 1
+
+        def first_pass(idx):
+            result = self.pm.generate_chunks_batch(idx, -1, 3)
+            self.pm.delete_chunk(0)   # the Editor deletes a row above while the render runs
+            return result
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = self.pm.render_with_checks([1, 2], first_pass, 3, log=lambda msg: None)
+        self.assertEqual([texts for texts, _ in self.pm.engine.calls],
+                         [self.LINES[1:], [self.LINES[1]]])
+        self.assertEqual(result["check_failed"], [])
+
     def test_rerendered_clip_gets_a_new_version(self):
         self._render()
         before = self.pm.load_chunks()[0]
