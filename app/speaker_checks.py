@@ -31,6 +31,16 @@ _TELEPATHY = re.compile(r"(?:(?<=\s)|^)\+[^+\n]+(?:\+|$)", re.M)
 # ("– Когда Кровавый Ангел не ответил, Лэнд продолжил.").
 _NOT_ATTRIBUTION = {"когда", "если", "пока", "хотя", "как", "но", "и", "а", "потом", "затем",
                     "when", "while", "as", "but", "and", "then"}
+# CLAUDE CODE: The attribution inside a quote that opens in narration tells a thought
+# ("“Сомневаюсь,– подумал Лэнд. –Вы не видели операцию”.") from quoted dialogue
+# ("«Привет, – сказал Зефон. – Как дела?»"). Thoughts are read by the narrator.
+_THOUGHT = re.compile(r"подума|думал|размышля|мысл|считал", re.I)
+# An attribution the book wrote without its dash ("– Да, ответил Кейн, чувствуя…").
+_UNDASHED = re.compile(
+    r",\s+(?=(?:(?:сказал|ответил|спросил|прошептал|крикнул|добавил|продолжил|повторил|пробормотал"
+    r"|возразил|заметил|перебил|рявкнул|проговорил|подтвердил|приказал|объявил|выдохнул|прорычал)а?"
+    r"|произн[её]с|произнесла|(?:согласил|отозвал|признал)(?:ся|ась))\s)", re.I)
+_PUNCT = ",.!?…:;"
 _PRONOUN_GENDER = {"он": "male", "она": "female", "he": "male", "she": "female"}
 _FIRST_PERSON = re.compile(r"\bя\s+([а-яё]{2,}л(а?))\b", re.I)
 _ATTRIBUTION_WORDS = 5
@@ -44,7 +54,10 @@ def speech_codes(text):
     A paragraph that starts with a dash is dialogue: speech until a dash after
     punctuation (the attribution), narration until a dash after punctuation
     (speech again). In other paragraphs a dash after a sentence end followed by a
-    capital letter starts speech ("Она рассмеялась. – Севик?")."""
+    capital letter starts speech ("Она рассмеялась. – Севик?"). A quote that opens in
+    narration is marked on its own (_mark_quote). Binaric <code> and +telepathy+ are
+    speech where they start the paragraph or a sentence; inside a sentence they are a
+    mention ("Всё время<Пора>отзывалось…")."""
     codes = bytearray(len(text))
     for para in _PARAGRAPH.finditer(text):
         start, end = para.span()
@@ -53,26 +66,64 @@ def speech_codes(text):
         if first >= end:
             continue
         dialogue = bool(_DASH.match(text, first))
+        quotes = [m.span() for m in _QUOTED.finditer(text, first, end)]
+        # (position, end of the marker, is a dash); an undashed attribution only ends speech.
+        events = sorted([(d.start(), d.end(), True) for d in _DASH.finditer(text, first + (1 if dialogue else 0), end)]
+                        + [(m.end(), m.end(), False) for m in _UNDASHED.finditer(text, first, end)])
         state, since = (SPEECH if dialogue else NARRATION), first
-        for dash in _DASH.finditer(text, first + (1 if dialogue else 0), end):
-            before = text[start:dash.start()].rstrip()[-1:]
-            after = text[dash.end():end].lstrip()[:1]
-            if state == SPEECH and before and before in ",.!?…:;":
+        for at, marker_end, dash in events:
+            if state == NARRATION and any(qs < at < qe for qs, qe in quotes):
+                continue
+            before = text[start:at].rstrip()[-1:]
+            after = text[marker_end:end].lstrip()[:1]
+            if state == SPEECH and (not dash or (before and before in _PUNCT)):
                 new = NARRATION
-            elif state == NARRATION and before and (
-                    (dialogue and before in ",.!?…:;") or (before in ".!?…:" and after.isupper())):
+            elif dash and state == NARRATION and before and (
+                    (dialogue and before in _PUNCT) or (before in ".!?…:" and after.isupper())):
                 new, dialogue = SPEECH, True
             else:
                 continue
-            codes[since:dash.start()] = bytes([state]) * (dash.start() - since)
-            state, since = new, dash.start()
+            codes[since:at] = bytes([state]) * (at - since)
+            state, since = new, at
         codes[since:end] = bytes([state]) * (end - since)
-        for pattern, code in ((_QUOTED, QUOTE), (_CODE, SPEECH), (_TELEPATHY, SPEECH)):
-            for m in pattern.finditer(text, start, end):
-                for i in range(m.start(), m.end()):
+        for qs, qe in quotes:
+            if codes[qs] == NARRATION:
+                _mark_quote(text, codes, qs, qe)
+            else:
+                for i in range(qs, qe):
                     if codes[i] == NARRATION:
-                        codes[i] = code
+                        codes[i] = QUOTE
+        for pattern in (_CODE, _TELEPATHY):
+            spoken = True
+            for m in pattern.finditer(text, start, end):
+                prefix = text[first:m.start()].rstrip()
+                if not prefix or prefix[-1] in ".!?…:–—»”\"":
+                    spoken = True
+                elif prefix[-1] not in "<>+":   # right after another span: as that one
+                    spoken = False
+                if spoken:
+                    for i in range(m.start(), m.end()):
+                        if codes[i] == NARRATION:
+                            codes[i] = SPEECH
     return codes
+
+
+def _mark_quote(text, codes, qs, qe):
+    """Codes of the quote text[qs:qe] that opens in narration. A dash after punctuation
+    inside it starts its own attribution (narration) and the next one ends it. With a
+    thinking verb in an attribution the quote is a thought (QUOTE, read by the narrator),
+    with another verb quoted dialogue (SPEECH); without one it stays QUOTE."""
+    segments, quoted, since = [], True, qs
+    for d in _DASH.finditer(text, qs + 1, qe):
+        before = text[qs:d.start()].rstrip()[-1:]
+        if before and before in _PUNCT:
+            segments.append((since, d.start(), quoted))
+            quoted, since = not quoted, d.start()
+    segments.append((since, qe, quoted))
+    clauses = [text[a:b] for a, b, q in segments if not q]
+    spoken = SPEECH if clauses and not any(_THOUGHT.search(c) for c in clauses) else QUOTE
+    for a, b, q in segments:
+        codes[a:b] = bytes([spoken if q else NARRATION]) * (b - a)
 
 
 def _align(book_words, line_words):

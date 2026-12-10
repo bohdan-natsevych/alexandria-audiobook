@@ -268,6 +268,43 @@ class SpeakerCheckTests(unittest.TestCase):
                        ("ИМПЕРАТОР", "Я установила точки когнитивного контроля,"), ("NARRATOR", "– сказала Иеронима."))
         self.assertEqual(_flags(lines, book, self.GUIDE), [(0, "gender"), (2, "attribution"), (2, "gender")])
 
+    def test_quoted_thoughts_are_narration_and_do_not_shift_the_dialogue_after_them(self):
+        book = ("   “Сомневаюсь,– подумал Лэнд. –Вы не видели операцию”.\n"
+                "   “Восемь,– считал он. –Девять. Десять. Одиннадцать”. Затем появился Микориан.\n"
+                "   “Гордыня… – Ра не смог избавиться от предательской мысли, что увидел амбиции своего "
+                "повелителя. –Чистейшая и непревзойдённая гордыня”.\n"
+                "   “Вы знаете,– подумал Зефон. –Вы знаете, что Кадай погиб”. – Ра занят в битве, – ответил "
+                "кустодий. – Я представляю его здесь.\n")
+        lines = _lines(("NARRATOR", "Сомневаюсь, подумал Лэнд. Вы не видели операцию."),
+                       ("NARRATOR", "Восемь, считал он. Девять. Десять. Одиннадцать. Затем появился Микориан."),
+                       ("NARRATOR", "Гордыня… – Ра не смог избавиться от предательской мысли, что увидел амбиции "
+                                    "своего повелителя. –Чистейшая и непревзойдённая гордыня"),
+                       ("NARRATOR", "Вы знаете, подумал Зефон. Вы знаете, что Кадай погиб."),
+                       ("ЗЕФОН", "Ра занят в битве,"), ("NARRATOR", "– ответил кустодий."),
+                       ("ЗЕФОН", "– Я представляю его здесь."))
+        self.assertEqual(_flags(lines, book, self.GUIDE), [])
+
+    def test_quoted_dialogue_with_a_said_attribution_stays_speech(self):
+        book = "   «Привет, – сказал Зефон. – Как дела?»\n"
+        lines = _lines(("ЗЕФОН", "Привет,"), ("NARRATOR", "– сказал Зефон."), ("NARRATOR", "– Как дела?"))
+        self.assertEqual(_flags(lines, book, self.GUIDE), [(2, "speech_in_narration")])
+
+    def test_code_word_inside_a_sentence_is_a_mention_not_speech(self):
+        book = ("   Он повиновался призывам архимандрита&lt;Дом,&gt;&lt;Дом,&gt;со всем поведением насекомого.\n"
+                "   Всё время&lt;Пора&gt;отзывалось в его чувствах.\n"
+                "   &lt;Пора,&gt;взывала она.\n")
+        lines = _lines(("NARRATOR", "Он повиновался призывам архимандрита<Дом><Дом>со всем поведением насекомого."),
+                       ("NARRATOR", "Всё время<Пора>отзывалось в его чувствах."),
+                       ("ИЕРОНИМА", "Пора,"), ("NARRATOR", "взывала она."))
+        self.assertEqual(_flags(lines, book, self.GUIDE), [])
+
+    def test_attribution_without_its_dash_ends_the_speech(self):
+        guide = self.GUIDE + [{"label": "КЕЙН", "also_called": ["Кейн"], "gender": "male"}]
+        book = "   – Да, ответил Кейн, чувствуя покалывание подозрения. – Это – всё что я требую. Пока что.\n"
+        lines = _lines(("КЕЙН", "Да,"), ("NARRATOR", "ответил Кейн, чувствуя покалывание подозрения."),
+                       ("КЕЙН", "– Это – всё что я требую. Пока что."))
+        self.assertEqual(_flags(lines, book, guide), [])
+
     def test_labels_the_book_never_uses_are_flagged_with_the_closest_guide_name(self):
         # "нравится" shares the first letters of НРАВОТ but is not a form of it; "нового" is a
         # form of "новый", "Скойе" of "Скойя".
