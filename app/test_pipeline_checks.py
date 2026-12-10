@@ -31,6 +31,7 @@ import project
 import ref_check
 import review_script
 import ru_stress
+import speaker_checks
 import tts
 from book_structure import HEADING, SCENE_BREAK, split_book, structure_entry
 import script_check
@@ -165,6 +166,122 @@ class ScriptCheckTests(unittest.TestCase):
     def test_missing_field_is_reported(self):
         self.assertTrue(entry_problems([{"speaker": "NARRATOR", "instruct": "n"}]))
         self.assertEqual(entry_problems(_entries("x")), [])
+
+
+def _lines(*pairs):
+    return [{"speaker": speaker, "text": text} for speaker, text in pairs]
+
+
+def _flags(lines, book, guide=None, aliases=None):
+    return [(f["index"], f["kind"]) for f in speaker_checks.check_lines(lines, book, guide, aliases)]
+
+
+class SpeakerCheckTests(unittest.TestCase):
+    # Passages of a RuLit .txt book (paragraphs start with spaces, dialogue with "–").
+    SAGITTAR = ("   – Сагиттар, – произнёс Император голосом, который перекрыл гул брони. Сагиттар, чей шлем "
+                "украшал расправивший крылья орёл, повернулся к своему сеньору:\n   – Мой король?\n")
+    GUIDE = [{"label": "ИМПЕРАТОР", "also_called": ["Император"], "gender": "male"},
+             {"label": "САГИТТАР", "also_called": [], "gender": "male"},
+             {"label": "ЛЭНД", "also_called": ["Лэнд", "Архан Лэнд"], "gender": "male"},
+             {"label": "ЗЕФОН", "also_called": [], "gender": "male"},
+             {"label": "ИЕРОНИМА", "also_called": ["жрица"], "gender": "female"},
+             {"label": "СКОЙЯ", "also_called": [], "gender": "female"}]
+
+    def test_correct_lines_are_not_flagged(self):
+        lines = _lines(("ИМПЕРАТОР", "Сагиттар,"),
+                       ("NARRATOR", "– произнёс Император голосом, который перекрыл гул брони. Сагиттар, чей "
+                                    "шлем украшал расправивший крылья орёл, повернулся к своему сеньору:"),
+                       ("САГИТТАР", "Мой король?"))
+        self.assertEqual(_flags(lines, self.SAGITTAR, self.GUIDE), [])
+
+    def test_narration_under_a_character_is_flagged(self):
+        lines = _lines(("ИМПЕРАТОР", "Сагиттар,"),
+                       ("NARRATOR", "– произнёс Император голосом, который перекрыл гул брони."),
+                       ("ОРЁЛ", "Сагиттар, чей шлем украшал расправивший крылья орёл, повернулся к "
+                                       "своему сеньору:"),
+                       ("САГИТТАР", "Мой король?"))
+        flags = speaker_checks.check_lines(lines, self.SAGITTAR, self.GUIDE)
+        self.assertEqual([(f["index"], f["kind"], f["speaker"]) for f in flags],
+                         [(2, "narration_as_character", "NARRATOR")])
+
+    def test_mixed_line_gets_a_split_at_the_attribution(self):
+        book = ("   – Когда-то жил писатель, – начал Он, – сочинитель детских рассказов, написавший историю "
+                "о деревянной марионетке.\n")
+        flags = speaker_checks.check_lines(_lines(("ИМПЕРАТОР", book.strip()[2:])), book, self.GUIDE)
+        self.assertEqual([f["kind"] for f in flags], ["mixed_line"])
+        self.assertEqual(flags[0]["parts"], [
+            {"speaker": "ИМПЕРАТОР", "text": "Когда-то жил писатель,"},
+            {"speaker": "NARRATOR", "text": "– начал Он,"},
+            {"speaker": "ИМПЕРАТОР", "text": "– сочинитель детских рассказов, написавший историю о деревянной "
+                                             "марионетке."}])
+
+    def test_speech_inside_a_narrator_line_is_flagged_with_a_split(self):
+        book = "   Она рассмеялась. Один из её придворных находился в камере поблизости. – Севик?\n"
+        flags = speaker_checks.check_lines(_lines(("NARRATOR", book.strip())), book, self.GUIDE)
+        self.assertEqual([f["kind"] for f in flags], ["speech_in_narration"])
+        self.assertEqual(flags[0]["parts"], [
+            {"speaker": "NARRATOR", "text": "Она рассмеялась. Один из её придворных находился в камере поблизости."},
+            {"speaker": None, "text": "– Севик?"}])
+
+    def test_quoted_names_in_narration_and_quoted_speech_of_a_character_pass(self):
+        book = ("   Деврам Севик назвал своего рыцаря “Аквила из Пепла”.\n"
+                "   «Пора», – раздался голос архимандрита.\n")
+        lines = _lines(("NARRATOR", "Деврам Севик назвал своего рыцаря “Аквила из Пепла”."),
+                       ("АРХИМАНДРИТ", "«Пора»"), ("NARRATOR", "– раздался голос архимандрита."))
+        self.assertEqual(_flags(lines, book, self.GUIDE), [])
+
+    def test_attribution_that_names_another_character_is_flagged(self):
+        book = "   – Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать.\n"
+        lines = _lines(("ЗЕФОН", "Да, да,"), ("NARRATOR", "– Лэнд махнул рукой Кровавому Ангелу замолчать."))
+        flags = speaker_checks.check_lines(lines, book, self.GUIDE)
+        self.assertEqual([(f["index"], f["kind"], f["speaker"]) for f in flags], [(0, "attribution", "ЛЭНД")])
+        # Another form of the guide name is the same character.
+        self.assertEqual(_flags(_lines(("АРХАН ЛЭНД", "Да, да,"),
+                                       ("NARRATOR", "– Лэнд махнул рукой Кровавому Ангелу замолчать.")),
+                                book, self.GUIDE), [])
+        # An alias that resolves to the named character is right.
+        self.assertEqual(_flags(_lines(("АРХАН", "Да, да,"),
+                                       ("NARRATOR", "– Лэнд махнул рукой Кровавому Ангелу замолчать.")),
+                                book, self.GUIDE, {"АРХАН": "ЛЭНД"}), [])
+
+    def test_telepathic_speech_between_plus_signs_is_speech(self):
+        book = "   +Скоро, Ра. Оно приближается. +\n"
+        self.assertEqual(_flags(_lines(("ИМПЕРАТОР", "Скоро, Ра. Оно приближается.")), book, self.GUIDE), [])
+
+    def test_roles_and_names_that_are_not_the_speaker_are_no_attribution(self):
+        guide = self.GUIDE + [{"label": "МАРЕЯ ЮЛ", "also_called": ["Марея"], "gender": "female"},
+                              {"label": "ОТЕЦ СКОЙИ", "also_called": ["отец"], "gender": "male"},
+                              {"label": "СЫН", "also_called": ["Кровавый Ангел"], "gender": "male"}]
+        book = ("   – Беги, Скойя, – сказал отец, глядя ей в глаза.\n"
+                "   – Сестра, – громче повторил он. Марея прижала палец к губам.\n"
+                "   – Почему? – Когда Кровавый Ангел не ответил, Лэнд продолжил.\n")
+        lines = _lines(("ПОЖИЛОЙ", "Беги, Скойя,"), ("NARRATOR", "– сказал отец, глядя ей в глаза."),
+                       ("ПИЛОТ", "Сестра,"), ("NARRATOR", "– громче повторил он. Марея прижала палец к губам."),
+                       ("ЛЭНД", "Почему?"), ("NARRATOR", "– Когда Кровавый Ангел не ответил, Лэнд продолжил."))
+        self.assertEqual([f for f in speaker_checks.check_lines(lines, book, guide) if f["kind"] == "attribution"],
+                         [])
+
+    def test_gender_that_contradicts_the_guide_is_flagged(self):
+        book = ("   – Дом, – произнёс он.\n"
+                "   – Я установила точки когнитивного контроля, – сказала Иеронима.\n")
+        lines = _lines(("ИЕРОНИМА", "Дом,"), ("NARRATOR", "– произнёс он."),
+                       ("ИМПЕРАТОР", "Я установила точки когнитивного контроля,"), ("NARRATOR", "– сказала Иеронима."))
+        self.assertEqual(_flags(lines, book, self.GUIDE), [(0, "gender"), (2, "attribution"), (2, "gender")])
+
+    def test_labels_the_book_never_uses_are_flagged_with_the_closest_guide_name(self):
+        # "нравится" shares the first letters of НРАВОТ but is not a form of it; "нового" is a
+        # form of "новый", "Скойе" of "Скойя".
+        book = ("   Скойя кивнула. Ярик и Ярин молчали. Это нравится нового голосу Скойе. "
+                "Новый голос раздался в воксе.\n")
+        lines = _lines(("СКВОЯ", "Скойя кивнула."), ("НРАВОТ", "Ярик и Ярин молчали."),
+                       ("НОВЫЙ ГОЛОС", "Новый голос раздался в воксе."))
+        flags = [f for f in speaker_checks.check_lines(lines, book, self.GUIDE) if f["kind"] == "unknown_label"]
+        self.assertEqual([(f["index"], f["speaker"]) for f in flags], [(0, "СКОЙЯ"), (1, None)])
+        self.assertTrue(speaker_checks._known_in_book("НОВОГО", sorted(script_check.words("новый"))))
+        # Two real characters with similar names are both in the book.
+        lines = _lines(("ЯРИК", "Ярик и Ярин молчали."), ("ЯРИН", "Ярик и Ярин молчали."))
+        self.assertEqual([f for f in speaker_checks.check_lines(lines, book + book, self.GUIDE)
+                          if f["kind"] == "unknown_label"], [])
 
 
 class BookStructureTests(unittest.TestCase):
