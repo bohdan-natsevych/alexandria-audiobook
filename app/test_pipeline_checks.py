@@ -1661,6 +1661,25 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(len(self.pm.speaker_checks()), 1)
         self.assertEqual(self.pm.set_speaker_ok(9, True), (None, "Invalid chunk index"))
 
+    def test_relabel_renames_every_line_of_a_speaker(self):
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        self.pm.set_speaker_ok(0, True)
+        self.pm._update_chunks_by_uid({self.pm.load_chunks()[1]["uid"]: {"status": "error"}})
+        with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"A2": {"type": "custom", "alias_of": "A"}}, f)
+
+        self.assertEqual(self.pm.relabel_speaker("NARRATOR", "B"), 2)
+        self.assertEqual(self.pm.relabel_speaker("A", "A2"), 1)
+        chunks = self.pm.refresh_stale()
+        self.assertEqual([c["speaker"] for c in chunks], ["B", "B", "A2"])
+        self.assertNotIn("speaker_ok", chunks[0])
+        # A new voice needs a new clip; another label of the same voice keeps it.
+        self.assertEqual([c["status"] for c in chunks], ["pending", "pending", "done"])
+        for old, new in (("B", " "), ("B", "B")):
+            with self.assertRaises(ValueError):
+                self.pm.relabel_speaker(old, new)
+
     def test_speaker_checks_need_the_book(self):
         self.pm.load_chunks()
         self.assertIsNone(self.pm.speaker_checks())

@@ -1511,6 +1511,19 @@ async def set_chunk_speaker_ok(index: int, request: SpeakerOkRequest):
         raise HTTPException(status_code=400, detail=error)
     return chunk
 
+class RelabelRequest(BaseModel):
+    old: str
+    new: str
+
+@app.post("/api/speakers/relabel")
+async def relabel_speaker(request: RelabelRequest):
+    """CLAUDE CODE: Give every Editor line labelled `old` the label `new`."""
+    try:
+        changed = project_manager.relabel_speaker(request.old, request.new)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "ok", "changed": changed}
+
 @app.post("/api/cancel_audio")
 async def cancel_audio():
     """Cancel ongoing audio generation and reset in-progress chunks."""

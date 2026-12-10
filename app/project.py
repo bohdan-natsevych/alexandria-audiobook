@@ -361,6 +361,27 @@ class ProjectManager:
             atomic_json_write(chunks, self.chunks_path)
             return chunk, None
 
+    def relabel_speaker(self, old, new):
+        """Give every line labelled `old` the label `new`; returns how many changed.
+        Failed lines become pending; done lines stay done until refresh_stale finds their
+        clip's voice changed (another label of the same voice keeps the clip)."""
+        new = (new or "").strip()
+        if not new or new == old:
+            raise ValueError("The new label must differ from the old one and not be empty")
+        with self._chunks_lock:
+            if not os.path.exists(self.chunks_path):
+                return 0
+            chunks = self._read_chunks()
+            changed = [c for c in chunks if c.get("speaker") == old]
+            for chunk in changed:
+                chunk["speaker"] = new
+                chunk.pop("speaker_ok", None)
+                if chunk.get("status") == "error":
+                    chunk["status"] = "pending"
+            if changed:
+                atomic_json_write(chunks, self.chunks_path)
+            return len(changed)
+
     def clip_review(self, index):
         """The clip check result of a line with its words compared to what was heard.
         Returns (review, error message)."""

@@ -737,6 +737,16 @@ def test_speaker_ok_invalid():
     assert_status(r, 400, "marking the speaker of a missing line must fail")
 
 
+def test_relabel_speaker():
+    # A label no line has: nothing changes.
+    r = post("/api/speakers/relabel", json={"old": f"{TEST_PREFIX}nobody", "new": f"{TEST_PREFIX}other"})
+    assert_status(r, 200)
+    if r.json().get("changed") != 0:
+        raise TestFailure(f"Expected changed=0, got {r.json()}")
+    r = post("/api/speakers/relabel", json={"old": f"{TEST_PREFIX}nobody", "new": " "})
+    assert_status(r, 400, "an empty new label must be rejected")
+
+
 def test_check_review_invalid():
     r = get("/api/chunks/99999/check_review")
     assert_status(r, 400, "reviewing the clip of a missing line must fail")
@@ -1459,6 +1469,7 @@ def run_all_tests():
     run_test("speaker_checks", test_speaker_checks)
     run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
     run_test("speaker_ok_invalid", test_speaker_ok_invalid)
+    run_test("relabel_speaker", test_relabel_speaker)
     run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
     run_test("insert_chunk_404", test_insert_chunk_404)

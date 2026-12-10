@@ -982,7 +982,7 @@
                             <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-outline-success btn-sm w-100" id="btn-regen-all" onclick="startRender(true)"><i class="fas fa-redo me-1"></i>Regenerate All</button></td>
                             <td class="text-center align-top"><button class="btn btn-danger btn-sm w-100" id="btn-cancel-render" onclick="cancelRender()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button></td>
                             <td class="align-middle text-muted px-1">|</td>
-                            <td class="text-center align-top" style="min-width:220px;"><div class="input-group input-group-sm flex-nowrap"><select class="form-select form-select-sm" id="regen-speaker-select" style="max-width:150px;"></select><button class="btn btn-outline-success btn-sm" id="btn-regen-speaker" onclick="regenerateSpeaker()"><i class="fas fa-user me-1"></i>Regenerate Speaker</button></div></td>
+                            <td class="text-center align-top" style="min-width:220px;"><div class="input-group input-group-sm flex-nowrap"><select class="form-select form-select-sm" id="regen-speaker-select" style="max-width:150px;"></select><button class="btn btn-outline-success btn-sm" id="btn-regen-speaker" onclick="regenerateSpeaker()"><i class="fas fa-user me-1"></i>Regenerate Speaker</button><button class="btn btn-outline-secondary btn-sm" onclick="relabelSpeaker()" title="Give every line of this speaker another label"><i class="fas fa-tag me-1"></i>Relabel</button></div></td>
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-outline-info btn-sm w-100" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button></td>
                             <td class="align-middle text-muted px-1">|</td>
@@ -996,7 +996,7 @@
                             <td class="text-center text-muted" style="font-size:0.7rem;">Re-render everything from scratch</td>
                             <td></td>
                             <td></td>
-                            <td class="text-center text-muted" style="font-size:0.7rem;">Re-render every line voiced by one speaker</td>
+                            <td class="text-center text-muted" style="font-size:0.7rem;">Re-render every line voiced by one speaker, or relabel its lines</td>
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Find rendered lines that fail the clip check</td>
                             <td></td>
@@ -2820,6 +2820,28 @@
             if (!await showConfirm(`Regenerate ${lines.length} line(s) voiced by ${owner}${labelNote}? This replaces their existing audio.`)) return;
             const uids = new Set(lines.map(c => c.uid));
             startRender(true, all => all.filter(c => uids.has(c.uid)));
+        };
+
+        // CLAUDE CODE: Every line labelled with the selected speaker gets another label; lines
+        // whose voice changes show as pending.
+        window.relabelSpeaker = async () => {
+            const old = document.getElementById('regen-speaker-select').value;
+            if (!old) {
+                showToast('No speaker selected', 'warning');
+                return;
+            }
+            const entered = prompt(`New label for every line of ${old}:`, old);
+            const label = (entered || '').trim();
+            if (!label || label === old) return;
+            const count = cachedChunks.filter(c => c.speaker === old).length;
+            if (!await showConfirm(`Relabel ${count} line(s) from ${old} to ${label}?`)) return;
+            try {
+                const result = await API.post('/api/speakers/relabel', { old, new: label });
+                showToast(`Relabelled ${result.changed} line(s) to ${label}`, 'success');
+                await loadChunks(true);
+            } catch (e) {
+                showToast('Relabel failed: ' + e.message, 'error');
+            }
         };
 
         // CLAUDE CODE: Check rendered clips that were never checked; lines that end
