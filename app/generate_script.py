@@ -366,6 +366,9 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
             )
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
+            # CLAUDE CODE: The rejected reply may have made the prompt too long for
+            # the server's context; the next attempt sends the plain prompt.
+            rejected_reply = None
             if attempt < max_retries:
                 continue
             raise LLMCallError(str(e)) from e

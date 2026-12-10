@@ -254,14 +254,15 @@ class ProjectManager:
                 "render_sig": render_sig, "check": None, "clip_version": uuid.uuid4().hex[:12]}, check
 
     def _submit_checks(self, jobs):
-        """Queue (uid, audio_path, render_sig, text) clips for the clip check."""
+        """Queue (uid, audio_path, render_sig, text, clip_version) clips for the clip check."""
         tts_cfg = self._load_tts_config()
         language = ref_check.whisper_language(tts_cfg.get("language", "English"))
         # CLAUDE CODE: Drama 3's failures (skipped words, repeats, drawn-out
         # sounds) usually keep the line's ending, so its clips are heard whole.
         whole = clone_engine_name(tts_cfg) == "drama3"
-        for uid, audio_path, render_sig, text in jobs:
+        for uid, audio_path, render_sig, text, clip_version in jobs:
             self.clip_checker.submit({"uid": uid, "audio_path": audio_path, "render_sig": render_sig,
+                                      "clip_version": clip_version,
                                       "text": text, "language": language, "whole": whole,
                                       "path": os.path.join(self.root_dir, audio_path)})
 
@@ -272,9 +273,12 @@ class ProjectManager:
                 return
             chunks = self._read_chunks()
             chunk = next((c for c in chunks if c["uid"] == job["uid"]), None)
+            # CLAUDE CODE: A re-render keeps the file name and, for an unchanged line,
+            # the render_sig; only clip_version tells the checked clip from a newer one.
             if (chunk is None or chunk.get("status") != "checking"
                     or chunk.get("audio_path") != job["audio_path"]
-                    or chunk.get("render_sig") != job["render_sig"]):
+                    or chunk.get("render_sig") != job["render_sig"]
+                    or chunk.get("clip_version") != job["clip_version"]):
                 return
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
             if error is not None:
@@ -301,6 +305,28 @@ class ProjectManager:
                 if chunk.get("status") == "checking" and (chunk["uid"], chunk.get("audio_path")) in uids:
                     chunk["status"] = "done"
             atomic_json_write(chunks, self.chunks_path)
+
+    def resume_interrupted_checks(self):
+        """Queue the check again for lines an earlier run of the app left "checking"
+        (the check queue lives only in memory); with checks off they become "done".
+        Call once at startup, before anything is rendered. Returns the number queued."""
+        if not os.path.exists(self.chunks_path):
+            return 0
+        enabled = self._checks_enabled()
+        jobs = []
+        with self._chunks_lock:
+            chunks = self._read_chunks()
+            stuck = [c for c in chunks if c.get("status") == "checking"]
+            for chunk in stuck:
+                if enabled:
+                    jobs.append((chunk["uid"], chunk.get("audio_path"), chunk.get("render_sig"),
+                                 chunk.get("text", ""), chunk.get("clip_version")))
+                else:
+                    chunk["status"] = "done"
+            if stuck and not enabled:
+                atomic_json_write(chunks, self.chunks_path)
+        self._submit_checks(jobs)
+        return len(jobs)
 
     def _wait_for_checks(self, cancel_check):
         """Wait for queued clip checks; on cancel drop the rest. False when cancelled."""
@@ -339,8 +365,10 @@ class ProjectManager:
         if not book_text:
             return None
         chunks = self.load_chunks()
-        flags = speaker_checks.check_lines(
-            [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks], book_text, guide, aliases)
+        lines = [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks]
+        if speaker_checks.single_voice(lines):
+            return []
+        flags = speaker_checks.check_lines(lines, book_text, guide, aliases)
         return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
                 for f in flags if not chunks[f["index"]].get("speaker_ok")]
 
@@ -420,13 +448,14 @@ class ProjectManager:
                         or (check.get("audio") == path and "ok" in check)):
                     continue
                 chunk["status"] = "checking"
-                jobs.append((chunk["uid"], path, chunk.get("render_sig"), chunk.get("text", "")))
+                jobs.append((chunk["uid"], path, chunk.get("render_sig"), chunk.get("text", ""),
+                             chunk.get("clip_version")))
             if jobs:
                 atomic_json_write(chunks, self.chunks_path)
         print(f"Checking {len(jobs)} clip(s) with speech recognition...")
         self._submit_checks(jobs)
         self._wait_for_checks(cancel_check)
-        uids = {uid for uid, _, _, _ in jobs}
+        uids = {job[0] for job in jobs}
         failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
         return {"checked": len(jobs), "failed": failed}
 
@@ -765,7 +794,7 @@ class ProjectManager:
             if missing:
                 return False, "Chunk was deleted while it was rendered"
             if check:
-                self._submit_checks([(uid, audio_path, render_sig, text)])
+                self._submit_checks([(uid, audio_path, render_sig, text, fields["clip_version"])])
             return True, audio_path
 
         except Exception as e:
@@ -1307,7 +1336,7 @@ class ProjectManager:
                     text = chunk_by_index[idx].get("text", "")
                     updates[uid], check = self._clip_fields(text, audio_path, render_sigs[idx])
                     if check:
-                        check_jobs.append((uid, audio_path, render_sigs[idx], text))
+                        check_jobs.append((uid, audio_path, render_sigs[idx], text, updates[uid]["clip_version"]))
                     results["completed"].append(idx)
                     results["audio_seconds"] += self._clip_seconds(audio_path)
                     print(f"Chunk {idx} completed: {audio_path}")

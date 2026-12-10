@@ -1,5 +1,6 @@
 import os
 import json
+import shutil
 import time
 import tempfile
 
@@ -21,27 +22,47 @@ def atomic_json_write(data, target_path, max_retries=5):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-
-        for attempt in range(max_retries):
-            try:
-                os.replace(tmp_path, target_path)
-                return
-            except OSError as e:
-                if attempt < max_retries - 1 and (
-                    e.errno == 5
-                    or "Access is denied" in str(e)
-                    or "being used by another process" in str(e)
-                ):
-                    delay = 0.05 * (2 ** attempt)
-                    time.sleep(delay)
-                    continue
-                raise
+        _replace_with_retries(tmp_path, target_path, max_retries)
     finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        _remove_quietly(tmp_path)
+
+
+def atomic_copy(src_path, target_path, max_retries=5):
+    """Copy src_path over target_path through a temp file and os.replace, so a
+    reader of target_path never sees a partly written file."""
+    directory = os.path.dirname(target_path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=os.path.splitext(target_path)[1], dir=directory)
+    os.close(fd)
+    try:
+        shutil.copy2(src_path, tmp_path)
+        _replace_with_retries(tmp_path, target_path, max_retries)
+    finally:
+        _remove_quietly(tmp_path)
+
+
+def _replace_with_retries(tmp_path, target_path, max_retries):
+    """os.replace with exponential backoff for Windows file locks (Access is denied / file in use)."""
+    for attempt in range(max_retries):
+        try:
+            os.replace(tmp_path, target_path)
+            return
+        except OSError as e:
+            if attempt < max_retries - 1 and (
+                e.errno == 5
+                or "Access is denied" in str(e)
+                or "being used by another process" in str(e)
+            ):
+                time.sleep(0.05 * (2 ** attempt))
+                continue
+            raise
+
+
+def _remove_quietly(path):
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 # CLAUDE CODE: On Russian books the LLM sometimes types a Cyrillic letter inside

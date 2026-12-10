@@ -5,6 +5,7 @@ import time
 import re
 import argparse
 import copy
+import filecmp
 import shutil
 import tempfile
 import hashlib
@@ -281,6 +282,10 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
 # with a shorter text (_design_reference).
 REF_TEXT_MIN_CHARS = 260
 REF_TEXT_MAX_CHARS = 340
+# CLAUDE CODE: Usual VoiceDesign reading rate, and the share of a reference
+# limit a text is sized to, so that a take at the usual rate fits.
+REF_CHARS_PER_SECOND = 12
+REF_LENGTH_MARGIN = 0.85
 
 
 def pick_ref_text(lines):
@@ -462,16 +467,29 @@ class VoiceConfigSaver:
     the start would undo Voices-tab edits made meanwhile (a new alias, a picked clip).
     """
 
+    # CLAUDE CODE: Seconds to wait before each new read of a file that exists but
+    # cannot be read (another process may be replacing or copying it).
+    READ_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
+
     def __init__(self, path):
         self.path = path
         self._saved = {}
 
     def _read(self):
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
+        """The file's content, {} when it does not exist yet.
+
+        Raises RuntimeError when it exists but stays unreadable: saving from {}
+        would drop every speaker this run did not change."""
+        for delay in self.READ_RETRY_DELAYS + (None,):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError) as e:
+                if delay is None:
+                    raise RuntimeError(f"{self.path} cannot be read ({e}); not saving over it") from e
+                time.sleep(delay)
 
     def load(self):
         data = self._read()
@@ -798,7 +816,10 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
 
     max_seconds = engine.max_clone_ref_seconds()
     if max_seconds is not None:
-        ref_text = shorten_ref_text(ref_text, REF_TEXT_MAX_CHARS)
+        # CLAUDE CODE: A limit too short for the usual reference length (ESpeech's
+        # 12 s) gets a text sized to it, so the first take is not over it.
+        fits = int(max_seconds * REF_CHARS_PER_SECOND * REF_LENGTH_MARGIN)
+        ref_text = shorten_ref_text(ref_text, fits if fits < REF_TEXT_MIN_CHARS else REF_TEXT_MAX_CHARS)
     candidates, rejected, too_long = [], [], 0
     for take in range(1, max(1, int(takes)) + 1):
         wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
@@ -808,7 +829,7 @@ def _design_reference(engine, description, ref_text, takes=1, language=None):
             print(f"Take {take}: {seconds:.1f}s, over the {max_seconds:.0f}s limit; the next take uses a shorter text.")
             rejected.append(wav_path)
             too_long += 1
-            ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * 0.85))
+            ref_text = shorten_ref_text(ref_text, int(len(ref_text) * max_seconds / seconds * REF_LENGTH_MARGIN))
             continue
         heard = " ".join(str(transcribe(wav_path, language) or "").split())
         if not heard:
@@ -886,8 +907,12 @@ def resolve_ref_check(root, voice_config, speaker, take, use):
     chosen = takes[take]
     text = chosen["text"] if use == "script" else chosen["heard"]
     ref_path = os.path.join(root, entry["ref_audio"])
-    # copyfile gives the clip a new modification time, so lines rendered with the old one show as pending.
-    shutil.copyfile(os.path.join(root, chosen["audio"]), ref_path)
+    take_path = os.path.join(root, chosen["audio"])
+    # CLAUDE CODE: The clip's modification time is part of each rendered line's
+    # render_sig: copying another take makes those lines pending; the take already
+    # in use (the same audio) is not copied, so they stay done.
+    if not (os.path.exists(ref_path) and filecmp.cmp(take_path, ref_path, shallow=False)):
+        shutil.copyfile(take_path, ref_path)
     entry["ref_text"] = text
     _clear_ref_check(root, entry)
     _set_designed_voice_text(root, os.path.basename(ref_path), text)

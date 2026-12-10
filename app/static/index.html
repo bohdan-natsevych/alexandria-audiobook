@@ -2748,6 +2748,7 @@
         };
 
         // pick(chunks) -> chunks to render; without it, pending (or all) non-empty lines.
+        // A line still "checking" has a fresh clip waiting for its check, so it is not pending.
         window.startRender = (regenerateAll = false, pick = null) => {
             const mode = document.getElementById('tts-mode').value;
             if (mode === 'external') {
@@ -2881,7 +2882,7 @@
 
             try {
                 const chunks = await API.get('/api/chunks');
-                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done'))
+                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
                     .filter(c => c.text && c.text.trim());
 
                 if (toProcess.length === 0) {
@@ -2965,7 +2966,7 @@
 
             try {
                 const chunks = await API.get('/api/chunks');
-                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done'))
+                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done' && c.status !== 'checking'))
                     .filter(c => c.text && c.text.trim());
 
                 if (toProcess.length === 0) {

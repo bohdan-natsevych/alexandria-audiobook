@@ -215,6 +215,12 @@ def _known_in_book(label, book_word_list):
     return True
 
 
+def single_voice(lines):
+    """True when every line of a script has the same label (single-speaker mode,
+    "Narrator" or a typed name): one voice reads the book, so no label needs checking."""
+    return len({line.get("speaker", "") for line in lines}) <= 1
+
+
 def check_lines(lines, book_text, guide=None, aliases=None):
     """Flags for script lines ({speaker, text}, in book order).
 

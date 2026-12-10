@@ -4,12 +4,11 @@ The server owns sampling, text chunking and context settings (the notebook write
 its config); this client only sends the line, the reference clip and the seed.
 """
 
-import json
 import random
 import re
 import threading
-import urllib.error
-import urllib.request
+
+import audiocpp_http
 
 DEFAULT_URL = "http://127.0.0.1:8035"
 DEFAULT_MODEL = "drama-3"
@@ -35,6 +34,9 @@ def _direction_part(text):
 
 def compose_input(text, instruct="", character_style=""):
     """Drama 3 performs a leading "[direction]" as a director's note for the line."""
+    # CLAUDE CODE: Brackets in the book text (footnote marks, editorial notes) would
+    # read as directions too; in parentheses Drama 3 reads them as text.
+    text = (text or "").replace("[", "(").replace("]", ")")
     parts = [p for p in (_direction_part(instruct), _direction_part(character_style)) if p]
     if not parts:
         return text
@@ -53,25 +55,7 @@ class Drama3Client:
 
     def synthesize(self, tts_input, ref_audio_path, ref_text, seed, output_path):
         """Render tts_input in the voice of ref_audio_path and write the WAV to output_path."""
-        body = json.dumps({"model": self.model, "input": tts_input, "voice_ref": ref_audio_path,
-                           "reference_text": ref_text, "seed": seed}, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(f"{self.url}/v1/audio/speech", data=body, method="POST",
-                                         headers={"Content-Type": "application/json; charset=utf-8"})
-        with _REQUEST_LOCK:
-            try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    audio = response.read()
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", errors="replace")
-                raise Drama3Error(f"Drama 3 server returned HTTP {e.code}: {detail[:300]}") from e
-            except (urllib.error.URLError, ConnectionRefusedError) as e:
-                raise Drama3Error(
-                    f"Drama 3 server is not reachable at {self.url}: start it (notebook Step 11)") from e
-            except TimeoutError as e:
-                raise Drama3Error(f"Drama 3 server did not answer within {self.timeout} s ({self.url})") from e
-            except OSError as e:
-                raise Drama3Error(f"Drama 3 request to {self.url} failed: {e}") from e
-        if not audio.startswith(b"RIFF"):
-            raise Drama3Error(f"Drama 3 server did not return WAV audio: {audio[:200]!r}")
-        with open(output_path, "wb") as f:
-            f.write(audio)
+        body = {"model": self.model, "input": tts_input, "voice_ref": ref_audio_path,
+                "reference_text": ref_text, "seed": seed}
+        audiocpp_http.post_speech(self.url, body, self.timeout, _REQUEST_LOCK, Drama3Error,
+                                  "Drama 3", "Step 11", output_path)

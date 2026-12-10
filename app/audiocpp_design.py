@@ -5,10 +5,11 @@ The server owns the model and its precision settings (the notebook writes its co
 this client sends the description, the text, the language and the seed.
 """
 
-import json
 import threading
 import urllib.error
 import urllib.request
+
+import audiocpp_http
 
 DEFAULT_URL = "http://127.0.0.1:8036"
 DEFAULT_MODEL = "qwen3-tts-voicedesign"
@@ -50,24 +51,5 @@ class DesignClient:
                 "options": {"instruct": description, "language": language}}
         if seed is not None and seed >= 0:
             body["seed"] = seed
-        request = urllib.request.Request(f"{self.url}/v1/audio/speech", method="POST",
-                                         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                                         headers={"Content-Type": "application/json; charset=utf-8"})
-        with _REQUEST_LOCK:
-            try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    audio = response.read()
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", errors="replace")
-                raise DesignError(f"Voice design server returned HTTP {e.code}: {detail[:300]}") from e
-            except (urllib.error.URLError, ConnectionRefusedError) as e:
-                raise DesignError(
-                    f"Voice design server is not reachable at {self.url}: start it (notebook Step 8)") from e
-            except TimeoutError as e:
-                raise DesignError(f"Voice design server did not answer within {self.timeout} s ({self.url})") from e
-            except OSError as e:
-                raise DesignError(f"Voice design request to {self.url} failed: {e}") from e
-        if not audio.startswith(b"RIFF"):
-            raise DesignError(f"Voice design server did not return WAV audio: {audio[:200]!r}")
-        with open(output_path, "wb") as f:
-            f.write(audio)
+        audiocpp_http.post_speech(self.url, body, self.timeout, _REQUEST_LOCK, DesignError,
+                                  "Voice design", "Step 8", output_path)

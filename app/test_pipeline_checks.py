@@ -18,7 +18,9 @@ import types
 import unittest
 from unittest import mock
 
+import httpx
 import numpy as np
+import openai
 import soundfile as sf
 
 import character_guide
@@ -386,6 +388,23 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertIn("First sentence is here.", seen[1][2]["content"])
         self.assertIn("Second sentence is there.", seen[1][3]["content"])
 
+    def test_retry_after_an_api_error_sends_the_plain_prompt(self):
+        sizes = []
+
+        def reply(messages):
+            sizes.append(len(messages))
+            if len(messages) > 2:   # the rejected reply made the prompt too long for the server
+                raise RuntimeError("the request exceeds the available context size")
+            texts = ["First sentence is here."] if len(sizes) == 1 else ["First sentence is here.",
+                                                                        "Second sentence is there."]
+            return json.dumps(_entries(*texts)), "stop"
+        with contextlib.redirect_stdout(io.StringIO()):
+            out = generate_script.process_chunk(FakeClient(reply), "m",
+                                                "First sentence is here. Second sentence is there.", 1, 1,
+                                                max_retries=2)
+        self.assertEqual(sizes, [2, 4, 2])
+        self.assertEqual(len(out), 2)
+
     def test_previous_source_text_is_in_the_prompt(self):
         prompts = []
 
@@ -572,6 +591,9 @@ class ReviewTests(unittest.TestCase):
                 ("АРХИМАНДРИТ", "Дом,"), ("NARRATOR", "– произнёс архимандрит."))]
         flags = review_script.speaker_flags(entries, book, guide, {})
         self.assertEqual(sorted(flags), [2])
+        # Single-speaker mode labels every line with one name, "Narrator" by default.
+        one_voice = [structure_entry(SCENE_BREAK)] + [dict(e, speaker="Narrator") for e in entries[1:]]
+        self.assertEqual(review_script.speaker_flags(one_voice, book, guide, {}), {})
         self.assertEqual(review_script.speaker_flags(entries, "", guide, {}), {})
         hints = review_script.batch_hints(entries, 1, len(entries), flags, guide)
         self.assertIn("SPEAKER CHECKS", hints)
@@ -618,6 +640,23 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("КЕННЕТ", seen[1][2]["content"])
         self.assertIn("repeated, moved or invented", seen[1][3]["content"])
 
+    def test_retry_after_an_api_error_sends_the_plain_prompt(self):
+        _log_next_to(self, review_script)
+        batch = _entries("Люди отвечали: «Ничего, кроме падающих с неба коз».")
+        repeated = batch + [{"speaker": "КЕННЕТ", "text": "Ничего, кроме падающих с неба коз.", "instruct": "n"}]
+        sizes = []
+
+        def reply(messages):
+            sizes.append(len(messages))
+            if len(messages) > 2:   # the rejected reply made the prompt too long for the server
+                raise openai.APIError("the request exceeds the available context size",
+                                      httpx.Request("POST", "http://llm"), body=None)
+            return json.dumps(repeated if len(sizes) == 1 else batch, ensure_ascii=False), "stop"
+        with contextlib.redirect_stdout(io.StringIO()):
+            out = review_script.review_batch(FakeClient(reply), "m", batch, 1, 1, max_retries=2)
+        self.assertEqual(sizes, [2, 4, 2])
+        self.assertEqual(out, batch)
+
 
 class SpeakerLinesTests(unittest.TestCase):
     def setUp(self):
@@ -651,6 +690,31 @@ class SpeakerLinesTests(unittest.TestCase):
 
     def test_no_script_gives_no_lines(self):
         self.assertEqual(utils.load_speaker_lines(self.root), [])
+
+
+class AtomicCopyTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.target = os.path.join(self.dir, "voice_config.json")
+        with open(self.target, "w", encoding="utf-8") as f:
+            f.write('{"OLD": {}}')
+
+    def test_copy_replaces_the_target(self):
+        src = os.path.join(self.dir, "saved.json")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write('{"NEW": {}}')
+        utils.atomic_copy(src, self.target)
+        with open(self.target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"NEW": {}}')
+        self.assertEqual(sorted(os.listdir(self.dir)), ["saved.json", "voice_config.json"])
+
+    def test_failed_copy_leaves_the_target_and_no_temp_file(self):
+        with self.assertRaises(OSError):
+            utils.atomic_copy(os.path.join(self.dir, "missing.json"), self.target)
+        with open(self.target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"OLD": {}}')
+        self.assertEqual(os.listdir(self.dir), ["voice_config.json"])
 
 
 class PersonaTests(unittest.TestCase):
@@ -722,6 +786,54 @@ class PersonaTests(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["ANNA"]["alias_of"], "BOB")
 
+    def _saver_with_changed_anna(self):
+        """(path, saver, voice_config): ANNA and BOB on disk, ANNA changed by the run."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "voice_config.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"ANNA": {"type": "custom"}, "BOB": {"type": "custom"}}, f)
+        saver = generate_personas.VoiceConfigSaver(path)
+        voice_config = saver.load()
+        voice_config["ANNA"] = {"type": "clone"}
+        return path, saver, voice_config
+
+    def test_save_stops_when_the_file_cannot_be_read(self):
+        path, saver, voice_config = self._saver_with_changed_anna()
+        # Another process is half-way through copying a saved config over the file.
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"BOB": {"ty')
+        with self.assertRaisesRegex(RuntimeError, "cannot be read"):
+            saver.save(voice_config)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"BOB": {"ty')
+
+    def test_save_waits_for_a_file_that_is_being_replaced(self):
+        path, saver, voice_config = self._saver_with_changed_anna()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"BOB": {"ty')
+
+        def finish_copy():
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"BOB": {"type": "design"}}, f)
+        timer = threading.Timer(0.1, finish_copy)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        saver.save(voice_config)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"ANNA": {"type": "clone"}, "BOB": {"type": "design"}})
+
+    def test_first_save_creates_the_file(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "voice_config.json")
+        saver = generate_personas.VoiceConfigSaver(path)
+        voice_config = saver.load()
+        voice_config["ANNA"] = {"type": "clone"}
+        saver.save(voice_config)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"ANNA": {"type": "clone"}})
+
     def test_spelling_alias_cleared_in_the_voices_tab_stays_cleared(self):
         voice_config = {"ДЖАЯ Д'АРК": {}, "ДЖАЯ Д’АРК": {"type": "clone", "alias_source": "spelling"},
                         "ЛЭНД.": {}}
@@ -790,18 +902,22 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(voice_config["ANNA"]["character_style"], "Female, about 30, warm mid pitch.")
         self.assertIn("fearful", voice_config["ANNA"]["description"])
 
-    def _design(self, heard_texts):
-        """Run _design_reference with fake takes that Whisper hears as heard_texts, one per take.
-        Returns ((wav_path, ref_text, check), paths of the takes made)."""
+    def _design(self, heard_texts, max_seconds=30.0, ref_text="Зъясьте, мама! Укъяю козю."):
+        """Run _design_reference with fake 1 s takes that Whisper hears as heard_texts, one per take,
+        for an engine whose reference limit is max_seconds. Returns ((wav_path, ref_text, check),
+        paths of the takes made); self.design_texts gets the text of each take."""
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
         made = []
+        self.design_texts = []
+        test = self
 
         class Engine:
             def max_clone_ref_seconds(self):
-                return 30.0
+                return max_seconds
 
             def generate_voice_design(self, description, sample_text):
+                test.design_texts.append(sample_text)
                 path = os.path.join(root, f"take{len(made)}.wav")
                 sf.write(path, np.full(24000, 1000, dtype=np.int16), 24000)
                 made.append(path)
@@ -811,8 +927,21 @@ class PersonaTests(unittest.TestCase):
         with mock.patch.object(ref_check, "transcribe", lambda path, language: next(heard)), \
                 mock.patch.object(ref_check, "trim_silent_edges", lambda path: None), \
                 contextlib.redirect_stdout(io.StringIO()):
-            return generate_personas._design_reference(Engine(), "Girl, 6.", "Зъясьте, мама! Укъяю козю.",
+            return generate_personas._design_reference(Engine(), "Girl, 6.", ref_text,
                                                        takes=len(heard_texts), language="ru"), made
+
+    SENTENCE = "Мы пойдём туда завтра утром, когда рассветёт."   # 45 characters, about 4 s
+
+    def test_espeech_first_take_text_fits_its_12_second_limit(self):
+        text = " ".join([self.SENTENCE] * 7)   # 321 characters, about 27 s
+        two = " ".join([self.SENTENCE] * 2)
+        (_, ref_text, _), _ = self._design([two], max_seconds=12.0, ref_text=text)
+        self.assertEqual((self.design_texts, ref_text), ([two], two))
+
+    def test_drama3_first_take_keeps_the_usual_reference_length(self):
+        text = " ".join([self.SENTENCE] * 7)
+        self._design([text], max_seconds=30.0, ref_text=text)
+        self.assertEqual(self.design_texts, [text])
 
     def test_a_take_below_the_match_bar_is_used_and_all_takes_are_kept(self):
         (wav_path, ref_text, check), made = self._design(["Ну мама.", "Здрасте, мама! Хочу козу."])
@@ -895,6 +1024,16 @@ class PersonaTests(unittest.TestCase):
         root, voice_config = self._saved_low_match_voice()
         generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
         self.assertEqual(voice_config["МЕЕХАЛА"]["ref_text"], "Зъясьте, мама!")
+
+    def test_fix_with_the_clip_in_use_leaves_the_clip_file_alone(self):
+        # Its modification time is part of every rendered line's render signature.
+        root, voice_config = self._saved_low_match_voice()
+        entry = voice_config["МЕЕХАЛА"]
+        ref = os.path.join(root, entry["ref_audio"])
+        os.utime(ref, ns=(1_000_000_000, 1_000_000_000))
+        generate_personas.resolve_ref_check(root, voice_config, "МЕЕХАЛА", take=0, use="script")
+        self.assertEqual(os.stat(ref).st_mtime_ns, 1_000_000_000)
+        self.assertNotIn("ref_check", entry)
 
     def test_fix_is_refused_without_an_open_check_or_after_the_clip_changed(self):
         root, voice_config = self._saved_low_match_voice()
@@ -1054,6 +1193,12 @@ class Drama3ClientTests(unittest.TestCase):
     def test_compose_input_strips_brackets_and_adds_traits(self):
         self.assertEqual(drama3_tts.compose_input("Да.", "Sad [quiet].", "Male, low."), "[sad quiet; male, low] Да.")
 
+    def test_brackets_in_the_text_become_parentheses(self):
+        # Only the leading [direction] is a note to the model; text in parentheses is read.
+        self.assertEqual(drama3_tts.compose_input("Глава 14 [Картинка: _3.jpg]", "Calm."),
+                         "[calm] Глава 14 (Картинка: _3.jpg)")
+        self.assertEqual(drama3_tts.compose_input("Сноска [1].", ""), "Сноска (1).")
+
     def test_request_carries_text_reference_and_seed(self):
         out = self._out()
         self.client.synthesize("[sad] Да.", self.ref, "Текст.", 7, out)
@@ -1078,6 +1223,12 @@ class Drama3ClientTests(unittest.TestCase):
         client = drama3_tts.Drama3Client(self.server.url, timeout=0.05)   # the fake answers after 0.2 s
         with self.assertRaisesRegex(drama3_tts.Drama3Error, "did not answer"):
             client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+
+    def test_reply_that_is_not_audio_is_an_error(self):
+        self.server.reply = b'{"error": "no"}'
+        with self.assertRaisesRegex(drama3_tts.Drama3Error, "Drama 3 server did not return WAV"):
+            self.client.synthesize("Да.", self.ref, "Текст.", 1, self._out())
+        self.assertFalse(os.path.exists(self._out()))
 
     def test_requests_are_sent_one_at_a_time(self):
         clients = [self.client, drama3_tts.Drama3Client(self.server.url)]
@@ -1142,6 +1293,22 @@ class VoiceDesignClientTests(unittest.TestCase):
         self.server.reply = b'{"error": "no"}'
         with self.assertRaisesRegex(audiocpp_design.DesignError, "did not return WAV"):
             self.client.design("Male.", "Текст.", "Russian", 1, self.out)
+
+    def test_slow_server_is_a_design_error(self):
+        client = audiocpp_design.DesignClient(self.server.url, timeout=0.05)   # the fake answers after 0.2 s
+        with self.assertRaisesRegex(audiocpp_design.DesignError, "Voice design server did not answer"):
+            client.design("Male.", "Текст.", "Russian", 1, self.out)
+
+    def test_requests_are_sent_one_at_a_time(self):
+        threads = [threading.Thread(target=audiocpp_design.DesignClient(self.server.url).design,
+                                    args=("Male.", "Текст.", "Russian", i, self.out + f"{i}.wav"))
+                   for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.server.bodies), 3)
+        self.assertEqual(self.server.max_active, 1)
 
 
 class TTSSettingsTests(unittest.TestCase):
@@ -1680,6 +1847,19 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.pm.relabel_speaker(old, new)
 
+    def test_single_speaker_script_gets_no_speaker_checks(self):
+        book = os.path.join(self.root, "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("   – Сагиттар, – произнёс Император голосом.\n   – Мой король?\n")
+        with open(os.path.join(self.root, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"input_file_path": book}, f)
+        # Single-speaker mode labels every line with one name, "Narrator" by default.
+        with open(self.pm.script_path, "w", encoding="utf-8") as f:
+            json.dump([{"speaker": "Narrator", "text": "– Сагиттар, – произнёс Император голосом.", "instruct": ""},
+                       {"speaker": "Narrator", "text": "– Мой король?", "instruct": ""}], f)
+        self.pm.load_chunks()
+        self.assertEqual(self.pm.speaker_checks(), [])
+
     def test_speaker_checks_need_the_book(self):
         self.pm.load_chunks()
         self.assertIsNone(self.pm.speaker_checks())
@@ -1769,6 +1949,27 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual(after["audio_path"], before["audio_path"])
         self.assertNotEqual(after["clip_version"], before["clip_version"])
 
+    def test_result_for_a_replaced_clip_is_not_stored_on_the_new_one(self):
+        started, release = threading.Event(), threading.Event()
+        verdicts = iter([(False, "Second line ends early.", "ends early"), (True, self.LINES[1], "")])
+
+        def check(path, text, language, whole):
+            verdict = next(verdicts)
+            if not verdict[0]:   # the first clip is still being heard when the line is rendered again
+                started.set()
+                release.wait(5)
+            return verdict
+
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunk_audio(1)
+            self.assertTrue(started.wait(5))
+            self.pm.generate_chunk_audio(1)   # the Editor renders the line again
+            release.set()
+            self.pm.clip_checker.wait()
+        chunk = self.pm.load_chunks()[1]
+        self.assertEqual((chunk["status"], chunk["check"]["ok"]), ("done", True))
+
     def test_line_that_always_ends_early_blocks_export_until_accepted(self):
         self.bad_checks_left = 99
         result = self._render()
@@ -1823,6 +2024,32 @@ class ClipCheckRenderTests(unittest.TestCase):
             self.assertEqual(self.pm.check_existing_clips(), {"checked": 3, "failed": [1]})
             self.assertEqual(self.pm.check_existing_clips(), {"checked": 0, "failed": []})
         self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done", "error", "done"])
+
+    def _restart_with_unfinished_checks(self, rows):
+        """Leave `rows` "checking" as a stopped app does, then start a new ProjectManager
+        (a new app session with an empty check queue) and return it."""
+        self._render()
+        chunks = self.pm.load_chunks()
+        self.pm._update_chunks_by_uid({chunks[i]["uid"]: {"status": "checking", "check": None} for i in rows})
+        self.wholes.clear()
+        pm = project.ProjectManager(self.root)
+        pm.clip_checker = clip_check.ClipChecker(pm._apply_check_result, check_fn=self._check)
+        return pm
+
+    def test_checks_left_by_an_earlier_session_are_queued_again(self):
+        pm = self._restart_with_unfinished_checks([0, 1])
+        self.bad_checks_left = 1
+        self.assertEqual(pm.resume_interrupted_checks(), 2)
+        pm.clip_checker.wait()
+        self.assertEqual([c["status"] for c in pm.load_chunks()], ["done", "error", "done"])
+        self.assertEqual(len(self.wholes), 2)
+
+    def test_unfinished_checks_are_dropped_when_checks_are_off(self):
+        pm = self._restart_with_unfinished_checks([0])
+        self._config(check_clips=False)
+        self.assertEqual(pm.resume_interrupted_checks(), 0)
+        self.assertEqual([c["status"] for c in pm.load_chunks()], ["done"] * 3)
+        self.assertEqual(self.wholes, [])
 
 
 if __name__ == "__main__":

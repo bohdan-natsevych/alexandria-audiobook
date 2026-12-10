@@ -12,7 +12,7 @@ from generate_script import parse_script_reply
 from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
-from speaker_checks import check_lines, load_inputs
+from speaker_checks import check_lines, load_inputs, single_voice
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
@@ -152,6 +152,9 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
             )
         except openai.APIError as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
+            # CLAUDE CODE: The rejected reply may have made the prompt too long for
+            # the server's context; the next attempt sends the plain prompt.
+            rejected_reply = None
             if attempt < max_retries:
                 continue
             raise LLMUnavailableError(str(e)) from e
@@ -269,8 +272,11 @@ def speaker_flags(entries, book_text, guide, aliases):
     if not book_text:
         return {}
     index = [i for i, e in enumerate(entries) if not is_structure(e)]
+    lines = [entries[i] for i in index]
+    if single_voice(lines):
+        return {}
     flags = {}
-    for f in check_lines([entries[i] for i in index], book_text, guide, aliases):
+    for f in check_lines(lines, book_text, guide, aliases):
         flags.setdefault(index[f["index"]], []).append(f)
     return flags
 

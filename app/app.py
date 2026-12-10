@@ -17,7 +17,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import atomic_json_write, load_speaker_lines
+from utils import atomic_copy, atomic_json_write, load_speaker_lines
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 
@@ -104,6 +104,11 @@ if _startup_chunks:
         project_manager.save_chunks(_startup_chunks)
         print(f"Startup: reset {_reset_count} stuck 'generating' chunk(s) to 'pending'")
     del _startup_chunks, _reset_count
+# CLAUDE CODE: The clip check queue of the previous session ended with it.
+_resumed_checks = project_manager.resume_interrupted_checks()
+if _resumed_checks:
+    print(f"Startup: checking {_resumed_checks} clip(s) again that the previous session left unchecked")
+del _resumed_checks
 
 # CORS for development
 app.add_middleware(
@@ -1603,11 +1608,12 @@ async def load_script(request: ScriptLoadRequest):
     if not os.path.exists(src):
         raise HTTPException(status_code=404, detail=f"Saved script '{request.name}' not found.")
 
-    shutil.copy2(src, SCRIPT_PATH)
+    # CLAUDE CODE: Copied atomically: a persona run may be reading voice_config.json.
+    atomic_copy(src, SCRIPT_PATH)
 
     companion = os.path.join(SCRIPTS_DIR, f"{request.name}.voice_config.json")
     if os.path.exists(companion):
-        shutil.copy2(companion, VOICE_CONFIG_PATH)
+        atomic_copy(companion, VOICE_CONFIG_PATH)
 
     # Delete chunks so they regenerate from the loaded script
     if os.path.exists(CHUNKS_PATH):
