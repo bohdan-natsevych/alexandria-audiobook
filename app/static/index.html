@@ -981,6 +981,8 @@
                             <td class="text-center align-top" style="min-width:120px;"><button class="btn btn-outline-success btn-sm w-100" id="btn-regen-all" onclick="startRender(true)"><i class="fas fa-redo me-1"></i>Regenerate All</button></td>
                             <td class="text-center align-top"><button class="btn btn-danger btn-sm w-100" id="btn-cancel-render" onclick="cancelRender()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button></td>
                             <td class="align-middle text-muted px-1">|</td>
+                            <td class="text-center align-top" style="min-width:220px;"><div class="input-group input-group-sm flex-nowrap"><select class="form-select form-select-sm" id="regen-speaker-select" style="max-width:150px;"></select><button class="btn btn-outline-success btn-sm" id="btn-regen-speaker" onclick="regenerateSpeaker()"><i class="fas fa-user me-1"></i>Regenerate Speaker</button></div></td>
+                            <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-outline-info btn-sm w-100" id="btn-check-clips" onclick="checkClips()"><i class="fas fa-headphones me-1"></i>Check Clips</button></td>
                             <td class="align-middle text-muted px-1">|</td>
                             <td class="text-center align-top" style="min-width:100px;"><button class="btn btn-warning btn-sm w-100" id="btn-merge"><i class="fas fa-file-audio me-1"></i>Merge All</button></td>
@@ -992,6 +994,8 @@
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Re-render everything from scratch</td>
                             <td></td>
+                            <td></td>
+                            <td class="text-center text-muted" style="font-size:0.7rem;">Re-render every line voiced by one speaker</td>
                             <td></td>
                             <td class="text-center text-muted" style="font-size:0.7rem;">Find rendered lines that fail the clip check</td>
                             <td></td>
@@ -2260,6 +2264,7 @@
                     const prevByUid = new Map(cachedChunks.map(c => [c.uid, c]));
                     chunks.forEach(chunk => updateChunkRow(chunk, prevByUid.get(chunk.uid)));
                     cachedChunks = chunks;
+                    refreshRegenSpeakerOptions(chunks);
                     reviewNavRefresh();
 
                     // Continue polling if generating or checking
@@ -2323,6 +2328,7 @@
                 }
 
                 cachedChunks = chunks;
+                refreshRegenSpeakerOptions(chunks);
                 reviewNavRefresh();
 
                 // If any chunk is generating or being checked, poll (without full redraw)
@@ -2628,6 +2634,7 @@
             document.getElementById('btn-batch-fast').style.display = 'inline-block';
             document.getElementById('btn-regen-all').style.display = 'inline-block';
             document.getElementById('btn-cancel-render').style.display = 'none';
+            document.getElementById('btn-regen-speaker').disabled = false;
             if (!skipApi) {
                 try {
                     await API.post('/api/cancel_audio', {});
@@ -2636,13 +2643,79 @@
             }
         };
 
-        window.startRender = (regenerateAll = false) => {
+        // pick(chunks) -> chunks to render; without it, pending (or all) non-empty lines.
+        window.startRender = (regenerateAll = false, pick = null) => {
             const mode = document.getElementById('tts-mode').value;
             if (mode === 'external') {
-                renderAll(regenerateAll);
+                renderAll(regenerateAll, pick);
             } else {
-                renderBatchFast(regenerateAll);
+                renderBatchFast(regenerateAll, pick);
             }
+        };
+
+        // CLAUDE CODE: Same resolution as ProjectManager._resolve_alias (alias_of chain,
+        // cycle-safe), so a speaker's lines are the lines that use that speaker's voice.
+        function resolveVoiceOwner(name, voiceConfig) {
+            const seen = new Set();
+            let current = name;
+            for (let i = 0; i < 8 && current && !seen.has(current); i++) {
+                seen.add(current);
+                const entry = voiceConfig[current] || {};
+                const alias = entry.alias_of || entry.alias;
+                if (typeof alias !== 'string' || !alias.trim() || alias === current) break;
+                current = alias;
+            }
+            return current;
+        }
+
+        function refreshRegenSpeakerOptions(chunks) {
+            const select = document.getElementById('regen-speaker-select');
+            if (!select) return;
+            const counts = new Map();
+            for (const c of chunks) {
+                const speaker = (c.speaker || '').trim();
+                if (speaker && (c.text || '').trim()) counts.set(speaker, (counts.get(speaker) || 0) + 1);
+            }
+            const names = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+            const key = names.map(n => `${n}:${counts.get(n)}`).join('|');
+            if (select.dataset.key === key) return;
+            const previous = select.value;
+            select.innerHTML = names.map(n =>
+                `<option value="${escapeHtml(n)}" ${n === previous ? 'selected' : ''}>${escapeHtml(n)} (${counts.get(n)})</option>`
+            ).join('');
+            select.dataset.key = key;
+        }
+
+        // CLAUDE CODE: Re-render every non-empty line whose label resolves to the chosen
+        // speaker's voice (aliases included), e.g. after that voice was redesigned.
+        window.regenerateSpeaker = async () => {
+            const chosen = document.getElementById('regen-speaker-select').value;
+            if (!chosen) {
+                showToast('No speaker selected', 'warning');
+                return;
+            }
+            let voiceConfig = {};
+            let chunks = [];
+            try {
+                const voices = await API.get('/api/voices');
+                voices.forEach(v => { voiceConfig[v.name] = v.config || {}; });
+                chunks = await API.get('/api/chunks');
+            } catch (e) {
+                showToast('Could not load voices or lines: ' + e.message, 'error');
+                return;
+            }
+            const owner = resolveVoiceOwner(chosen, voiceConfig);
+            const lines = chunks.filter(c => (c.text || '').trim()
+                && resolveVoiceOwner((c.speaker || '').trim(), voiceConfig) === owner);
+            if (lines.length === 0) {
+                showToast(`No lines use the voice of ${owner}`, 'warning');
+                return;
+            }
+            const labels = [...new Set(lines.map(c => (c.speaker || '').trim()))].sort((a, b) => a.localeCompare(b));
+            const labelNote = labels.length > 1 ? ` (labels: ${labels.join(', ')})` : '';
+            if (!await showConfirm(`Regenerate ${lines.length} line(s) voiced by ${owner}${labelNote}? This replaces their existing audio.`)) return;
+            const uids = new Set(lines.map(c => c.uid));
+            startRender(true, all => all.filter(c => uids.has(c.uid)));
         };
 
         // CLAUDE CODE: Check rendered clips that were never checked; lines that end
@@ -2673,15 +2746,16 @@
             }, 3000);
         };
 
-        window.renderAll = async (regenerateAll = false) => {
+        window.renderAll = async (regenerateAll = false, pick = null) => {
             isRenderingAll = true;
             document.getElementById('btn-batch-fast').style.display = 'none';
             document.getElementById('btn-regen-all').style.display = 'none';
             document.getElementById('btn-cancel-render').style.display = 'inline-block';
+            document.getElementById('btn-regen-speaker').disabled = true;
 
             try {
                 const chunks = await API.get('/api/chunks');
-                const toProcess = (regenerateAll ? chunks : chunks.filter(c => c.status !== 'done'))
+                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done'))
                     .filter(c => c.text && c.text.trim());
 
                 if (toProcess.length === 0) {
@@ -2690,7 +2764,7 @@
                     return;
                 }
 
-                if (regenerateAll && !await showConfirm(`Regenerate all ${toProcess.length} non-empty chunks? This will replace existing audio.`)) {
+                if (regenerateAll && !pick && !await showConfirm(`Regenerate all ${toProcess.length} non-empty chunks? This will replace existing audio.`)) {
                     cancelRender(true);
                     return;
                 }
@@ -2756,15 +2830,16 @@
             }
         };
 
-        window.renderBatchFast = async (regenerateAll = false) => {
+        window.renderBatchFast = async (regenerateAll = false, pick = null) => {
             isRenderingAll = true;
             document.getElementById('btn-batch-fast').style.display = 'none';
             document.getElementById('btn-regen-all').style.display = 'none';
             document.getElementById('btn-cancel-render').style.display = 'inline-block';
+            document.getElementById('btn-regen-speaker').disabled = true;
 
             try {
                 const chunks = await API.get('/api/chunks');
-                const toProcess = (regenerateAll ? chunks : chunks.filter(c => c.status !== 'done'))
+                const toProcess = (pick ? pick(chunks) : regenerateAll ? chunks : chunks.filter(c => c.status !== 'done'))
                     .filter(c => c.text && c.text.trim());
 
                 if (toProcess.length === 0) {
