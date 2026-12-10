@@ -1492,6 +1492,25 @@ async def accept_chunk_clip(index: int):
         raise HTTPException(status_code=400, detail=error)
     return chunk
 
+@app.get("/api/speaker_checks")
+def get_speaker_checks():
+    """CLAUDE CODE: Editor lines whose speaker does not fit the dialogue marks of the
+    uploaded book (speaker_checks.check_lines), except lines marked fine. `available` is
+    false when the book file is gone. A sync endpoint: the check takes about a second."""
+    flags = project_manager.speaker_checks()
+    return {"available": flags is not None, "flags": flags or []}
+
+class SpeakerOkRequest(BaseModel):
+    ok: bool = True
+
+@app.post("/api/chunks/{index}/speaker_ok")
+async def set_chunk_speaker_ok(index: int, request: SpeakerOkRequest):
+    """CLAUDE CODE: Mark a line's speaker as checked and fine (ok=false clears the mark)."""
+    chunk, error = project_manager.set_speaker_ok(index, request.ok)
+    if chunk is None:
+        raise HTTPException(status_code=400, detail=error)
+    return chunk
+
 @app.post("/api/cancel_audio")
 async def cancel_audio():
     """Cancel ongoing audio generation and reset in-progress chunks."""

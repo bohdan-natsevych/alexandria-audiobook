@@ -1291,6 +1291,7 @@
                 // Trigger tab specific loads
                 if (e.target.dataset.tab === 'editor') {
                     loadChunks();
+                    loadSpeakerChecks();
                 } else if (e.target.dataset.tab === 'voices') {
                     loadVoices();
                 } else if (e.target.dataset.tab === 'designer') {
@@ -2136,6 +2137,82 @@
             return html;
         }
 
+        // CLAUDE CODE: Speaker checks (/api/speaker_checks): lines whose label does not fit the
+        // book's dialogue marks, shown under the line's speaker and stepped through by the
+        // review navigator. Loaded when the Editor opens or redraws and after a speaker or text
+        // edit (the check takes about a second, so not on every poll). Before an app restart
+        // that adds the endpoint, the request fails and nothing is shown.
+        let speakerFlags = new Map(); // chunk uid -> [flag]
+        let speakerChecksRequest = 0;
+
+        async function loadSpeakerChecks() {
+            const request = ++speakerChecksRequest;
+            let result;
+            try {
+                result = await API.get('/api/speaker_checks');
+            } catch (e) {
+                result = { flags: [] };
+            }
+            if (request !== speakerChecksRequest) return;
+            speakerFlags = new Map();
+            (result.flags || []).forEach(f => {
+                if (!speakerFlags.has(f.uid)) speakerFlags.set(f.uid, []);
+                speakerFlags.get(f.uid).push(f);
+            });
+            refreshSpeakerCheckCells();
+        }
+
+        function clipText(text, limit = 60) {
+            const t = String(text || '').replace(/\s+/g, ' ').trim();
+            return t.length <= limit ? t : t.slice(0, limit).trimEnd() + '…';
+        }
+
+        function speakerCheckHtml(chunk) {
+            const flags = speakerFlags.get(chunk.uid) || [];
+            if (!flags.length) return '';
+            const items = flags.map(f => {
+                let html = `<div><i class="fas fa-exclamation-triangle me-1"></i>${escapeHtml(f.reason)}`;
+                if (f.speaker && f.speaker !== chunk.speaker) {
+                    html += ` <button class="btn btn-outline-warning btn-sm py-0 px-1" data-speaker="${escapeHtml(f.speaker)}" onclick="useSuggestedSpeaker(${chunk.id}, this.dataset.speaker)" title="Set the speaker to ${escapeHtml(f.speaker)}">${escapeHtml(f.speaker)}</button>`;
+                }
+                if ((f.paragraph_speakers || []).length) {
+                    html += `<div class="text-muted">other speech in this paragraph: ${escapeHtml(f.paragraph_speakers.join(', '))}</div>`;
+                }
+                if ((f.parts || []).length) {
+                    html += `<div class="text-muted">split: ${f.parts.map(p => `${escapeHtml(p.speaker || '?')} «${escapeHtml(clipText(p.text))}»`).join(' | ')}</div>`;
+                }
+                return html + '</div>';
+            }).join('');
+            return `<div class="small text-warning-emphasis mt-1">${items}<button class="btn btn-outline-secondary btn-sm py-0 mt-1" onclick="markSpeakerOk(${chunk.id})" title="The speaker is right: stop flagging this line until its speaker or text changes">Speaker is fine</button></div>`;
+        }
+
+        function refreshSpeakerCheckCells() {
+            const byId = new Map(cachedChunks.map(c => [String(c.id), c]));
+            document.querySelectorAll('#chunks-table-body > tr[data-id]').forEach(tr => {
+                const chunk = byId.get(tr.dataset.id);
+                const cell = tr.querySelector('.speaker-check-cell');
+                if (chunk && cell) cell.innerHTML = speakerCheckHtml(chunk);
+            });
+            reviewNavRefresh();
+        }
+
+        window.useSuggestedSpeaker = async (id, speaker) => {
+            const chunk = cachedChunks.find(c => c.id === id);
+            const select = document.querySelector(`tr[data-id="${id}"] > td:nth-child(2) > select`);
+            if (chunk && select) select.outerHTML = buildSpeakerSelect({ ...chunk, speaker });
+            await updateChunk(id, 'speaker', speaker);
+        };
+
+        window.markSpeakerOk = async (id) => {
+            try {
+                const chunk = await API.post(`/api/chunks/${id}/speaker_ok`, { ok: true });
+                speakerFlags.delete(chunk.uid);
+                refreshSpeakerCheckCells();
+            } catch (e) {
+                showToast('Failed to mark the speaker as fine: ' + e.message, 'error');
+            }
+        };
+
         function reviewWordsHtml(words) {
             return words.map(([word, state]) =>
                 state ? `<span class="review-word review-${state}">${escapeHtml(word)}</span>` : escapeHtml(word)
@@ -2294,6 +2371,7 @@
                 }
 
                 // Check if we can do incremental update
+                let redrawn = false;
                 const canIncrement = !forceFullRedraw &&
                                     cachedChunks.length === chunks.length &&
                                     tbody.children.length === chunks.length;
@@ -2310,6 +2388,7 @@
                     });
                 } else {
                     // Full redraw needed
+                    redrawn = true;
                     tbody.innerHTML = chunks.map(chunk => {
                         const audioPlayer = chunk.audio_path ? chunkAudioHtml(chunk) :
                             '<span class="chunk-no-audio text-muted small">No audio</span>';
@@ -2325,7 +2404,7 @@
                                 <td class="text-center align-middle" style="white-space:nowrap;">
                                     <button class="chunk-action-btn chunk-toggle-btn" onclick="toggleChunkExpand(this)" title="Expand/collapse"><i class="fas fa-chevron-down"></i></button><button class="chunk-action-btn" onclick="insertChunkAfter(${chunk.id})" title="Insert line below"><i class="fas fa-plus"></i></button><button class="chunk-action-btn" onclick="deleteChunk(${chunk.id})" title="Delete line"><i class="fas fa-trash" style="color:#dc3545;"></i></button>
                                 </td>
-                                <td>${buildSpeakerSelect(chunk)}</td>
+                                <td>${buildSpeakerSelect(chunk)}<div class="speaker-check-cell">${speakerCheckHtml(chunk)}</div></td>
                                 <td><textarea class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(${chunk.id}, 'text', this.value)">${escapeHtml(chunk.text)}</textarea></td>
                                 <td>
                                     <textarea class="form-control form-control-sm chunk-instruct" rows="2" onchange="updateChunk(${chunk.id}, 'instruct', this.value)" title="Short TTS direction (3-8 words)">${escapeHtml(chunk.instruct || '')}</textarea>
@@ -2349,6 +2428,7 @@
                 cachedChunks = chunks;
                 refreshRegenSpeakerOptions(chunks);
                 reviewNavRefresh();
+                if (redrawn) loadSpeakerChecks();
 
                 // If any chunk is generating or being checked, poll (without full redraw)
                 if (chunkPollNeeded(chunks)) {
@@ -2566,6 +2646,11 @@
                 await API.post(`/api/chunks/${id}`, data);
                 // Don't reload entire table to preserve focus, but maybe update status badge if needed
                 // For now, next loadChunks will show updated status (pending)
+                if (field === 'speaker' || field === 'text') {
+                    const chunk = cachedChunks.find(c => c.id === id);
+                    if (chunk) chunk[field] = value;
+                    loadSpeakerChecks();
+                }
             } catch (e) {
                 console.error("Update failed", e);
                 showToast("Failed to update chunk", 'error');
@@ -3557,8 +3642,8 @@
         };
 
         // CLAUDE CODE: Steps through what needs the user, like merge conflicts: Editor lines with
-        // status "error" (failed clip check or failed render) and Voices cards with an open
-        // reference check. The current item is kept per tab as {key, order} (chunk uid / speaker,
+        // status "error" (failed clip check or failed render) or a speaker check, and Voices
+        // cards with an open reference check. The current item is kept per tab as {key, order} (chunk uid / speaker,
         // position in the list), so a step after the item was accepted or fixed continues from
         // where it was; with no current item the step starts from the top of the screen.
         const reviewNavCurrent = { editor: null, voices: null };
@@ -3573,7 +3658,7 @@
             if (tab === 'editor') {
                 const rows = new Map([...document.querySelectorAll('#chunks-table-body > tr[data-id]')].map(tr => [tr.dataset.id, tr]));
                 return cachedChunks.map((c, order) => ({ key: c.uid, order, el: rows.get(String(c.id)), status: c.status }))
-                    .filter(item => item.status === 'error' && item.el);
+                    .filter(item => (item.status === 'error' || speakerFlags.has(item.key)) && item.el);
             }
             if (tab === 'voices') {
                 const cards = new Map([...document.querySelectorAll('#voices-list .voice-card')].map(card => [card.dataset.voice, card]));

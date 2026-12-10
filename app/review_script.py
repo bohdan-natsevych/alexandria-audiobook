@@ -12,7 +12,7 @@ from generate_script import parse_script_reply
 from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
-from speaker_checks import check_lines
+from speaker_checks import check_lines, load_inputs
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
@@ -253,8 +253,6 @@ def _relevant_cast(batch, text, guide):
             or any(named(n) for n in [entry.get("label", "")] + list(entry.get("also_called", [])))]
 
 
-VOICE_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "voice_config.json")
-STATE_PATH = os.path.join(os.path.dirname(__file__), "..", "state.json")
 SPEAKER_CHECKS_HEADER = (
     "SPEAKER CHECKS (code compared these entries with the dialogue marks of the book: dashes, quotes, "
     "<code>, +telepathy+; entries are counted from 1 in SCRIPT ENTRIES TO REVIEW). A check can be wrong: "
@@ -310,16 +308,6 @@ def batch_hints(entries, start, end, flags, guide):
     if roles:
         parts.append(ROLE_LABELS_HEADER + "\n" + "\n".join(roles))
     return "\n\n".join(parts)
-
-
-def _load_book_text():
-    """Text of the book the script was made from (state.json), or "" when it is gone."""
-    path = (_load_json(STATE_PATH) or {}).get("input_file_path")
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read()
-    except (OSError, TypeError, ValueError):
-        return ""
 
 
 def _load_review_sources():
@@ -519,9 +507,7 @@ def main():
         print("No saved source passages (script_sources.json); reviewing from the script entries alone")
     # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
     # label does not fit the dialogue marks; the review alone left most of these.
-    aliases = {name: cfg["alias_of"] for name, cfg in (_load_json(VOICE_CONFIG_PATH) or {}).items()
-               if isinstance(cfg, dict) and cfg.get("alias_of")}
-    book_text = _load_book_text()
+    book_text, _, aliases = load_inputs(os.path.join(os.path.dirname(__file__), ".."))
     flags = speaker_flags(entries, book_text, guide, aliases)
     if book_text:
         print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")

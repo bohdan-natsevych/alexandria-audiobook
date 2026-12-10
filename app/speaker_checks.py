@@ -11,9 +11,11 @@ thoughts) and quoted titles look like mistakes but are not.
 """
 import bisect
 import difflib
+import json
+import os
 import re
 
-from character_guide import guide_label_for
+from character_guide import guide_label_for, merge_name_forms
 from script_check import _plain_chars, word_spans, words
 
 NARRATOR = "NARRATOR"
@@ -326,3 +328,32 @@ def check_lines(lines, book_text, guide=None, aliases=None):
                 flags.append({"index": i, "kind": "unknown_label", "reason": reason, "speaker": hint,
                               "parts": None, "paragraph_speakers": []})
     return flags
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def load_inputs(root_dir):
+    """(book text, guide entries, aliases) for check_lines, from the project files in
+    root_dir: the uploaded book named in state.json ("" when it is gone), the character
+    guide with name forms merged, and {label: alias_of} from voice_config.json."""
+    state = _read_json(os.path.join(root_dir, "state.json"))
+    book_path = state.get("input_file_path") if isinstance(state, dict) else None
+    try:
+        with open(book_path, encoding="utf-8") as f:
+            book_text = f.read()
+    except (OSError, TypeError, ValueError):
+        book_text = ""
+    guide_file = _read_json(os.path.join(root_dir, "character_guide.json"))
+    guide = [e for e in (guide_file.get("guide", []) if isinstance(guide_file, dict) else [])
+             if isinstance(e, dict) and e.get("label")]
+    merge_name_forms(guide)
+    voices = _read_json(os.path.join(root_dir, "voice_config.json"))
+    aliases = {name: cfg["alias_of"] for name, cfg in (voices if isinstance(voices, dict) else {}).items()
+               if isinstance(cfg, dict) and cfg.get("alias_of")}
+    return book_text, guide, aliases

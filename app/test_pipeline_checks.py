@@ -332,6 +332,24 @@ class SpeakerCheckTests(unittest.TestCase):
         self.assertEqual([f for f in speaker_checks.check_lines(lines, book + book, self.GUIDE)
                           if f["kind"] == "unknown_label"], [])
 
+    def test_inputs_come_from_the_project_files(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        self.assertEqual(speaker_checks.load_inputs(root), ("", [], {}))
+        book = os.path.join(root, "book.txt")
+        files = {"book.txt": self.SAGITTAR, "state.json": {"input_file_path": book},
+                 "character_guide.json": {"guide": [{"label": "ВАЛЬДОР", "also_called": []},
+                                                    {"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор"]}]},
+                 "voice_config.json": {"СТРАЖ": {"type": "clone", "alias_of": "ВАЛЬДОР"},
+                                       "ВАЛЬДОР": {"type": "clone"}}}
+        for name, data in files.items():
+            with open(os.path.join(root, name), "w", encoding="utf-8") as f:
+                f.write(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+        book_text, guide, aliases = speaker_checks.load_inputs(root)
+        self.assertEqual(book_text, self.SAGITTAR)
+        self.assertEqual([e["label"] for e in guide], ["КОНСТАНТИН ВАЛЬДОР"])  # name forms merged
+        self.assertEqual(aliases, {"СТРАЖ": "ВАЛЬДОР"})
+
 
 class BookStructureTests(unittest.TestCase):
     def test_scene_breaks_and_headings(self):
@@ -1615,6 +1633,37 @@ class ProjectTests(unittest.TestCase):
         ok, message = self.pm.merge_audio()
         self.assertFalse(ok)
         self.assertIn("3 of 3 lines", message)
+
+    def test_speaker_checks_skip_lines_marked_fine_until_speaker_or_text_changes(self):
+        book = os.path.join(self.root, "book.txt")
+        with open(book, "w", encoding="utf-8") as f:
+            f.write("   – Сагиттар, – произнёс Император голосом.\n   – Мой король?\n")
+        with open(os.path.join(self.root, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"input_file_path": book}, f)
+        with open(self.pm.script_path, "w", encoding="utf-8") as f:
+            json.dump([{"speaker": "ИМПЕРАТОР", "text": "Сагиттар,", "instruct": "a"},
+                       {"speaker": "NARRATOR", "text": "– произнёс Император голосом.", "instruct": "b"},
+                       {"speaker": "NARRATOR", "text": "Мой король?", "instruct": "c"}], f)
+        uid = self.pm.load_chunks()[2]["uid"]
+        flags = self.pm.speaker_checks()
+        self.assertEqual([(f["uid"], f["id"], f["kind"]) for f in flags], [(uid, 2, "speech_in_narration")])
+
+        self.assertIsNone(self.pm.set_speaker_ok(2, True)[1])
+        self.assertEqual(self.pm.speaker_checks(), [])
+        self.pm.update_chunk(2, {"instruct": "d", "speaker": "NARRATOR", "text": "Мой король?"})
+        self.assertEqual(self.pm.speaker_checks(), [])  # nothing the check reads changed
+        self.pm.update_chunk(2, {"speaker": "ИМПЕРАТОР"})
+        self.pm.update_chunk(2, {"speaker": "NARRATOR"})
+        self.assertEqual(len(self.pm.speaker_checks()), 1)
+
+        self.pm.set_speaker_ok(2, True)
+        self.pm.set_speaker_ok(2, False)
+        self.assertEqual(len(self.pm.speaker_checks()), 1)
+        self.assertEqual(self.pm.set_speaker_ok(9, True), (None, "Invalid chunk index"))
+
+    def test_speaker_checks_need_the_book(self):
+        self.pm.load_chunks()
+        self.assertIsNone(self.pm.speaker_checks())
 
 
 class _RecordingEngine(_Engine):

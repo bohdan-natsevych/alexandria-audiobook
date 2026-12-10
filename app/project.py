@@ -329,6 +329,38 @@ class ProjectManager:
             atomic_json_write(chunks, self.chunks_path)
             return chunk, None
 
+    def speaker_checks(self):
+        """speaker_checks.check_lines flags of the Editor's lines, each with the line's
+        `uid` and `id`, leaving out lines marked fine (`speaker_ok`); None when the
+        uploaded book is gone (the checks read its dialogue marks)."""
+        import speaker_checks
+
+        book_text, guide, aliases = speaker_checks.load_inputs(self.root_dir)
+        if not book_text:
+            return None
+        chunks = self.load_chunks()
+        flags = speaker_checks.check_lines(
+            [{"speaker": c.get("speaker", ""), "text": c.get("text", "")} for c in chunks], book_text, guide, aliases)
+        return [dict(f, uid=chunks[f["index"]]["uid"], id=f["index"])
+                for f in flags if not chunks[f["index"]].get("speaker_ok")]
+
+    def set_speaker_ok(self, index, ok):
+        """Mark a line's speaker as checked and fine (or clear the mark); update_chunk clears
+        it when the speaker or text changes. Returns (chunk, error message)."""
+        with self._chunks_lock:
+            if not os.path.exists(self.chunks_path):
+                return None, "No chunks"
+            chunks = self._read_chunks()
+            if not (0 <= index < len(chunks)):
+                return None, "Invalid chunk index"
+            chunk = chunks[index]
+            if ok:
+                chunk["speaker_ok"] = True
+            else:
+                chunk.pop("speaker_ok", None)
+            atomic_json_write(chunks, self.chunks_path)
+            return chunk, None
+
     def clip_review(self, index):
         """The clip check result of a line with its words compared to what was heard.
         Returns (review, error message)."""
@@ -556,6 +588,9 @@ class ProjectManager:
         chunks = self.load_chunks()
         if 0 <= index < len(chunks):
             chunk = chunks[index]
+            # CLAUDE CODE: "Speaker is fine" was said about this speaker and text.
+            if any(key in data and data[key] != chunk.get(key) for key in ("speaker", "text")):
+                chunk.pop("speaker_ok", None)
             # Update fields
             if "text" in data: chunk["text"] = data["text"]
             if "instruct" in data: chunk["instruct"] = data["instruct"]

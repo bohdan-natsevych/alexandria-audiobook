@@ -595,6 +595,7 @@ def test_get_chunks():
             "instruct": data[0].get("instruct", ""),
             "speaker": data[0].get("speaker", ""),
         }
+        shared["chunk0_speaker_ok"] = bool(data[0].get("speaker_ok"))
 
 
 def test_update_chunk():
@@ -613,6 +614,9 @@ def test_update_chunk():
     # Restore original
     orig = shared.get("chunk0_original", {})
     post("/api/chunks/0", json=orig)
+    # CLAUDE CODE: Changing the text cleared the line's "speaker is fine" mark.
+    if shared.get("chunk0_speaker_ok"):
+        post("/api/chunks/0/speaker_ok", json={"ok": True})
 
 
 def test_update_chunk_pause_after():
@@ -699,6 +703,38 @@ def test_update_chunk_404():
 def test_accept_chunk_clip_invalid():
     r = post("/api/chunks/99999/accept", json={})
     assert_status(r, 400, "accepting the clip of a missing line must fail")
+
+
+def test_speaker_checks():
+    r = get("/api/speaker_checks")
+    assert_status(r, 200)
+    data = r.json()
+    if not isinstance(data.get("available"), bool) or not isinstance(data.get("flags"), list):
+        raise TestFailure(f"Expected available (bool) and flags (list), got {data}")
+    for flag in data["flags"][:20]:
+        for key in ("uid", "id", "kind", "reason", "speaker", "parts", "paragraph_speakers"):
+            assert_key(flag, key)
+
+
+def test_speaker_ok_round_trip():
+    if not shared.get("has_chunks"):
+        raise TestFailure("SKIP: no chunks available")
+    try:
+        r = post("/api/chunks/0/speaker_ok", json={"ok": True})
+        assert_status(r, 200)
+        if r.json().get("speaker_ok") is not True:
+            raise TestFailure(f"speaker_ok not set: {r.json()}")
+        r = post("/api/chunks/0/speaker_ok", json={"ok": False})
+        assert_status(r, 200)
+        if "speaker_ok" in r.json():
+            raise TestFailure(f"speaker_ok not cleared: {r.json()}")
+    finally:
+        post("/api/chunks/0/speaker_ok", json={"ok": bool(shared.get("chunk0_speaker_ok"))})
+
+
+def test_speaker_ok_invalid():
+    r = post("/api/chunks/99999/speaker_ok", json={"ok": True})
+    assert_status(r, 400, "marking the speaker of a missing line must fail")
 
 
 def test_check_review_invalid():
@@ -1420,6 +1456,9 @@ def run_all_tests():
     run_test("update_chunk_404", test_update_chunk_404)
     run_test("accept_chunk_clip_invalid", test_accept_chunk_clip_invalid)
     run_test("check_review_invalid", test_check_review_invalid)
+    run_test("speaker_checks", test_speaker_checks)
+    run_test("speaker_ok_round_trip", test_speaker_ok_round_trip)
+    run_test("speaker_ok_invalid", test_speaker_ok_invalid)
     run_test("check_clips_with_no_lines", test_check_clips_with_no_lines)
     run_test("insert_chunk", test_insert_chunk)
     run_test("insert_chunk_404", test_insert_chunk_404)
