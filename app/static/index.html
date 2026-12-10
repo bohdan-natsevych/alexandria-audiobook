@@ -504,6 +504,7 @@
                     <p>Voices are detected from the generated script. Changes are saved automatically.</p>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
                         <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
+                        <button class="btn btn-outline-primary" id="btn-gen-personas-selected" onclick="generatePersonas([...(window._personaPicks || [])])" title="Generate personas only for the voices ticked below" disabled>Generate Selected (<span id="persona-pick-count">0</span>)</button>
                         <div class="form-check form-switch m-0">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()" checked>
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
@@ -1721,7 +1722,8 @@
             }
         }
 
-        async function generatePersonas() {
+        // CLAUDE CODE: speakers = the voices ticked on the Voices tab; [] = every speaker.
+        async function generatePersonas(speakers = []) {
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
             const advancedToggle = document.getElementById('advanced-persona-toggle');
@@ -1733,7 +1735,7 @@
                 if (cancelButton) {
                     cancelButton.style.display = '';
                 }
-                await API.post('/api/generate_personas', { advanced, batch_size: batchSize });
+                await API.post('/api/generate_personas', { advanced, batch_size: batchSize, speakers });
                 pollPersonaStatus();
             } catch (e) {
                 showToast('Failed to start persona generation: ' + e.message, 'error');
@@ -1808,7 +1810,7 @@
                     <div class="card-body">
                         <div class="row">
                             <div class="col-md-3">
-                                <h5 class="card-title">${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
+                                <h5 class="card-title"><input class="form-check-input persona-pick me-2" type="checkbox" title="Select for Generate Selected"${(window._personaPicks || new Set()).has(voice.name) ? ' checked' : ''}>${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
                                 ${openRefCheck(config) ? `<div class="mb-1"><span class="badge bg-warning text-dark" title="What Whisper heard in the reference clip matches its text only this well">Text match ${Math.round(config.ref_check.takes[0].match * 100)}%</span> <button class="btn btn-sm btn-warning py-0" onclick="showRefCheck(this)"><i class="fas fa-wrench"></i> Fix</button></div>` : ''}
                                 <div class="form-text small text-muted mt-1">Alias of:</div>
                                 <select class="form-select form-select-sm alias-select mt-1">
@@ -1975,6 +1977,9 @@
             window._voicesData = voices;
             // Cache simple names for alias dropdowns
             window._voicesNames = voices.map(v => v.name);
+            // CLAUDE CODE: Ticked voices stay ticked across reloads while they still exist.
+            window._personaPicks = new Set([...(window._personaPicks || [])].filter(n => window._voicesNames.includes(n)));
+            updatePersonaPickCount();
             const container = document.getElementById('voices-list');
             if (voices.length === 0) {
                 container.innerHTML = '<div class="alert alert-info">No voices found. Generate a script first.</div>';
@@ -2065,8 +2070,22 @@
             }, 800);
         }
 
+        function updatePersonaPickCount() {
+            const count = (window._personaPicks || new Set()).size;
+            document.getElementById('persona-pick-count').textContent = count;
+            document.getElementById('btn-gen-personas-selected').disabled = count === 0;
+        }
+
         // Auto-save on any change inside the voices list
-        document.getElementById('voices-list').addEventListener('change', () => {
+        document.getElementById('voices-list').addEventListener('change', (e) => {
+            // CLAUDE CODE: A persona tick is a selection, not a voice setting.
+            if (e.target.classList.contains('persona-pick')) {
+                const name = e.target.closest('.voice-card').dataset.voice;
+                window._personaPicks = window._personaPicks || new Set();
+                if (e.target.checked) window._personaPicks.add(name); else window._personaPicks.delete(name);
+                updatePersonaPickCount();
+                return;
+            }
             debouncedSaveVoices();
         });
         document.getElementById('voices-list').addEventListener('input', () => {

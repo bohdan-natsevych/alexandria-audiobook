@@ -415,6 +415,7 @@ class ContextualReviewRequest(BaseModel):
 class GeneratePersonasRequest(BaseModel):
     advanced: bool = False
     batch_size: int = 40
+    speakers: List[str] = []  # CLAUDE CODE: only these speakers; empty = every speaker
 
 class PreparerConfig(BaseModel):
     audio_filename: str
@@ -1007,6 +1008,13 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if process_state["persona"]["running"]:
         raise HTTPException(status_code=400, detail="Persona generation already running")
 
+    # CLAUDE CODE: generate_personas.py takes the list comma-separated and
+    # silently skips names that are not speakers of the script lines.
+    known = {line["speaker"] for line in load_speaker_lines(ROOT_DIR)}
+    unknown = [s for s in request.speakers if s not in known or "," in s]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Not speakers of the script lines: {', '.join(unknown)}")
+
     process_state["persona"]["cancel"] = False
 
     # Unload TTS engine to free GPU for the subprocess
@@ -1019,8 +1027,10 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if request.advanced:
         batch_size = max(1, min(int(request.batch_size or 40), 200))
         command.extend(["--advanced", "--batch-size", str(batch_size)])
+    if request.speakers:
+        command.extend(["--speakers", ",".join(request.speakers)])
     background_tasks.add_task(run_process, command, "persona")
-    return {"status": "started", "advanced": request.advanced}
+    return {"status": "started", "advanced": request.advanced, "speakers": request.speakers}
 
 
 @app.post("/api/cancel_persona")

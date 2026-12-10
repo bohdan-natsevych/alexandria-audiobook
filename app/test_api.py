@@ -572,6 +572,14 @@ def test_ref_check_rejects_unknown_text_choice():
     assert_status(r, 422)
 
 
+def test_generate_personas_rejects_unknown_speakers():
+    # CLAUDE CODE: Rejected before the run starts, so no persona generation begins.
+    r = post("/api/generate_personas", json={"speakers": [f"{TEST_PREFIX}no_such_speaker"]})
+    assert_status(r, 400)
+    if "no_such_speaker" not in r.text:
+        raise TestFailure(f"Expected the unknown speaker in the error, got {r.text}")
+
+
 # ── Section 7: Chunks ───────────────────────────────────────
 
 def test_get_chunks():
@@ -1401,6 +1409,7 @@ def run_all_tests():
     run_test("ref_check_unknown_voice_404", test_ref_check_unknown_voice_404)
     run_test("ref_check_without_open_check_400", test_ref_check_without_open_check_400)
     run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)
+    run_test("generate_personas_rejects_unknown_speakers", test_generate_personas_rejects_unknown_speakers)
 
     section("Chunks")
     run_test("get_chunks", test_get_chunks)
