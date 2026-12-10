@@ -535,6 +535,55 @@ def apply_guide_aliases(selected_speakers, script_speakers, voice_config, guide)
     return remaining, auto_aliases
 
 
+def _spelling_key(name):
+    return "".join(ch for ch in unicodedata.normalize("NFC", str(name)).lower() if ch.isalnum())
+
+
+def same_spelling_aliases(speakers, names):
+    """{speaker: name} for speakers that are another name of `names` spelled the same apart
+    from case, punctuation and spaces (ДЖАЯ Д’АРК / ДЖАЯ Д'АРК).
+
+    Other similar names are only reported ("Check: ..."): a name inside a longer label
+    (ДАРК in ДЖАЯ Д'АРК) or the same name after an honorific (MR. / MRS. HOLMES) can be
+    another person, so the user decides in the Voices tab (Alias). Each pair is aliased
+    one way only."""
+    aliases = {}
+    reported = set()
+    for speaker in speakers:
+        if speaker.upper() in _NARRATOR_LABELS:
+            continue
+        key = _spelling_key(speaker)
+        others = [n for n in names if n != speaker and n not in aliases]
+        same = next((n for n in others if key and _spelling_key(n) == key), None)
+        if same:
+            print(f"Alias: {speaker} -> {same} (the same label spelled differently).")
+            aliases[speaker] = same
+            continue
+        close = _resolve_to_canonical(speaker, others, threshold=0.8)
+        if close and frozenset((speaker, close)) not in reported:
+            reported.add(frozenset((speaker, close)))
+            print(f"Check: speaker {speaker} may be {close} (similar name). If it is, set {speaker}'s "
+                  f"Alias to {close} in the Voices tab so both use one voice.")
+    return aliases
+
+
+def apply_same_spelling_aliases(selected_speakers, names, voice_config):
+    """Set alias_of for selected speakers that same_spelling_aliases matches, in voice_config.
+
+    Returns (speakers that still need a persona, {speaker: name} newly aliased). Like
+    apply_guide_aliases, alias_source marks the alias so a later run keeps the user's
+    choice once the Voices tab clears or changes it."""
+    decided = [s for s in selected_speakers if voice_config.get(s, {}).get("alias_source") == "spelling"]
+    # A speaker that already has an alias uses that voice and is no candidate.
+    names = [n for n in names if not voice_config.get(n, {}).get("alias_of")]
+    aliases = same_spelling_aliases([s for s in selected_speakers if s not in decided], names)
+    for speaker, name in aliases.items():
+        voice_config[speaker] = dict(voice_config.get(speaker, {}), alias_of=name, alias_source="spelling")
+    remaining = [s for s in selected_speakers if s not in aliases
+                 and not (s in decided and voice_config[s].get("alias_of"))]
+    return remaining, aliases
+
+
 def report_same_person_candidates(speakers, script_speakers, guide):
     """Print speakers that may be another speaking character under a second label.
 
@@ -1079,29 +1128,11 @@ def run_basic_persona_generation(selected_speakers, samples, narrator_context, v
     # was before this run. A resumed run reuses them, because by then
     # voice_config already holds the speakers finished earlier.
     if progress.get("aliases") is None:
-        # Step 1: Pre-process with exact heuristic + high-confidence fuzzy matching
+        # CLAUDE CODE: Labels spelled the same and guide name forms were aliased in main()
+        # for both modes; similar names were only reported, because a name inside a longer
+        # label (ДАРК / ДЖАЯ Д'АРК) can be another person.
         resolved_aliases = {}
-        remaining_speakers = []
-
-        for speaker in selected_speakers:
-            existing_names = [n for n in voice_config.keys() if n != speaker]
-            # Fast heuristic exact check
-            norm_self = normalize_speaker_name(speaker)
-            heuristic_alias = ""
-            for candidate in existing_names:
-                if normalize_speaker_name(candidate) == norm_self and norm_self:
-                    heuristic_alias = candidate
-                    break
-
-            if not heuristic_alias and existing_names:
-                # High-confidence fuzzy check
-                heuristic_alias = _resolve_to_canonical(speaker, existing_names, threshold=0.8)
-
-            if heuristic_alias:
-                print(f"Fast heuristic/fuzzy alias detected: {speaker} -> {heuristic_alias}")
-                resolved_aliases[speaker] = heuristic_alias
-            else:
-                remaining_speakers.append(speaker)
+        remaining_speakers = list(selected_speakers)
 
         # Step 2: One-shot batch alias resolution for the remaining speakers (if alias-check is enabled)
         if args.alias_check and remaining_speakers:
@@ -1336,6 +1367,11 @@ def main():
         if auto_aliases:
             _atomic_json_write(voice_config, voice_config_path)
         report_same_person_candidates(selected_speakers, samples, guide)
+    if selected_speakers:
+        names = list(dict.fromkeys(list(voice_config) + list(samples)))
+        selected_speakers, spelled = apply_same_spelling_aliases(selected_speakers, names, voice_config)
+        if spelled:
+            _atomic_json_write(voice_config, voice_config_path)
 
     if not selected_speakers:
         print("No speakers to process.")

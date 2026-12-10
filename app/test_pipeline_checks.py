@@ -421,6 +421,42 @@ class PersonaTests(unittest.TestCase):
         # A role word, an ambiguous name and a non-speaking target stay separate.
         self.assertEqual(aliases, {"ВАЛЬДОР": "КОНСТАНТИН ВАЛЬДОР"})
 
+    def test_only_labels_spelled_the_same_are_aliased_and_similar_names_are_reported(self):
+        names = ["ДЖАЯ Д'АРК", "MR. HOLMES", "КОНСТАНТИН ВАЛЬДОР", "ДЖАЯ Д’АРК", "ДАРК", "MRS. HOLMES", "ВАЛЬДОР"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            aliases = generate_personas.same_spelling_aliases(names[3:], names)
+        # ДАРК is a boy, not the baroness; MRS. HOLMES is not MR. HOLMES.
+        self.assertEqual(aliases, {"ДЖАЯ Д’АРК": "ДЖАЯ Д'АРК"})
+        for speaker, other in (("ДАРК", "ДЖАЯ Д'АРК"), ("MRS. HOLMES", "MR. HOLMES"),
+                               ("ВАЛЬДОР", "КОНСТАНТИН ВАЛЬДОР")):
+            self.assertIn(f"Check: speaker {speaker} may be {other}", out.getvalue())
+
+    def test_two_spellings_of_one_label_do_not_alias_each_other(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            aliases = generate_personas.same_spelling_aliases(["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"],
+                                                              ["ДЖАЯ Д'АРК", "ДЖАЯ Д’АРК"])
+        self.assertEqual(aliases, {"ДЖАЯ Д'АРК": "ДЖАЯ Д’АРК"})
+
+    def test_similar_names_are_reported_once_and_not_when_already_aliased(self):
+        voice_config = {"ВАЛЬДОР": {"alias_of": "КОНСТАНТИН ВАЛЬДОР"}, "КОНСТАНТИН ВАЛЬДОР": {},
+                        "ДЖАЯ Д'АРК": {}, "ДАРК": {}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            generate_personas.apply_same_spelling_aliases(
+                ["КОНСТАНТИН ВАЛЬДОР", "ДЖАЯ Д'АРК", "ДАРК"], list(voice_config), voice_config)
+        self.assertEqual(out.getvalue().count("Check:"), 1)
+        self.assertIn("ДАРК", out.getvalue())
+
+    def test_spelling_alias_cleared_in_the_voices_tab_stays_cleared(self):
+        voice_config = {"ДЖАЯ Д'АРК": {}, "ДЖАЯ Д’АРК": {"type": "clone", "alias_source": "spelling"},
+                        "ЛЭНД.": {}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            remaining, aliased = generate_personas.apply_same_spelling_aliases(
+                ["ДЖАЯ Д’АРК", "ЛЭНД"], list(voice_config) + ["ЛЭНД"], voice_config)
+        self.assertEqual((remaining, aliased), (["ДЖАЯ Д’АРК"], {"ЛЭНД": "ЛЭНД."}))
+        self.assertEqual(voice_config["ЛЭНД"], {"alias_of": "ЛЭНД.", "alias_source": "spelling"})
+
     def test_saved_guide_entries_for_one_person_are_merged_and_the_short_label_aliased(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
