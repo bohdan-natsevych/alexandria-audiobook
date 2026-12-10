@@ -96,10 +96,12 @@ def coverage_problems(source_text, entries):
 
     matched_src = [False] * len(src)
     matched_out = [False] * len(out)
+    out_to_src = {}
     for block in difflib.SequenceMatcher(None, src, out, autojunk=False).get_matching_blocks():
         for k in range(block.size):
             matched_src[block.a + k] = True
             matched_out[block.b + k] = True
+            out_to_src[block.b + k] = block.a + k
 
     problems = []
     total = sum(matched_src) / len(src)
@@ -111,11 +113,43 @@ def coverage_problems(source_text, entries):
     for (start, end), sentence in zip(src_parts, sentences):
         if _poorly_matched(matched_src, start, end):
             problems.append(f"source sentence missing or changed: {sentence[:80]!r}")
-    for (start, end), entry in zip(out_parts, entries):
+    for k, ((start, end), entry) in enumerate(zip(out_parts, entries)):
         if _poorly_matched(matched_out, start, end):
             problems.append(f"entry not found in the source (repeated, moved or invented): "
                             f"{str(entry.get('text', ''))[:80]!r}")
+        elif _read_twice(src, out, out_to_src, out_parts, k):
+            problems.append(f"words read twice (the source has them once): {str(entry.get('text', ''))[:80]!r}")
     return problems
+
+
+# CLAUDE CODE: How many entries before and after a short entry are compared with it.
+REPEAT_NEIGHBOURS = 2
+
+
+def _count(seq, run):
+    return sum(1 for i in range(len(seq) - len(run) + 1) if seq[i:i + len(run)] == run)
+
+
+def _read_twice(src, out, out_to_src, out_parts, k):
+    """True when entry k, shorter than MIN_PART_WORDS, repeats words of a neighbouring entry
+    and the neighbourhood has more copies of them than the source passage it came from.
+
+    The LLM can keep a speech in the narrator entry and read it again as its own entry
+    ("– Да, да, – Лэнд махнул…" then "Да, да,"). Such entries are too short for the
+    per-entry check, and a few repeated words stay under MAX_EXTRA_SHARE. Which copy the
+    alignment leaves unmatched is arbitrary, so copies are counted instead."""
+    start, end = out_parts[k]
+    if not 0 < end - start < MIN_PART_WORDS:
+        return False
+    run = out[start:end]
+    first, last = max(0, k - REPEAT_NEIGHBOURS), min(len(out_parts), k + REPEAT_NEIGHBOURS + 1) - 1
+    if not any(_count(out[a:b], run) for j, (a, b) in enumerate(out_parts[first:last + 1], first) if j != k):
+        return False
+    lo, hi = out_parts[first][0], out_parts[last][1]
+    aligned = [out_to_src[i] for i in range(lo, hi) if i in out_to_src]
+    if not aligned:
+        return False
+    return _count(out[lo:hi], run) > _count(src[min(aligned):max(aligned) + 1], run)
 
 
 MAX_FEEDBACK_PROBLEMS = 10

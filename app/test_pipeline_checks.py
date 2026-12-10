@@ -116,6 +116,41 @@ class ScriptCheckTests(unittest.TestCase):
         self.assertTrue(coverage_problems(self.SRC, _entries("The first sentence is here.", "The first sentence is here.",
                                                              "The second sentence is there.")))
 
+    # Real passages of a RuLit .txt book. The script kept each speech in the narrator entry
+    # and read it again as a short character entry; entries under MIN_PART_WORDS words are
+    # only counted in the totals, and 3 extra words of ~80 stay under MAX_EXTRA_SHARE.
+    REPEAT_SRC = ("Он вспомнил, как Император провёл рукой в перчатке по развеваемым ветром волосам, убирая их "
+                  "со Своего смуглого лица. Ветер теребил гребни на шлемах Громовых Воинов.\n"
+                  "– Сагиттар, – произнёс Император голосом, который перекрыл гул брони. Сагиттар, чей шлем "
+                  "украшал расправивший крылья орёл, повернулся к своему сеньору:\n"
+                  "– Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать. – Шахты – опасные места, где часто "
+                  "происходят утечки природного газа. Даже устойчивые сервиторы могут пострадать.")
+
+    def test_speech_read_twice_as_a_short_entry_is_rejected(self):
+        problems = coverage_problems(self.REPEAT_SRC, [
+            {"speaker": "NARRATOR", "text": "Он вспомнил, как Император провёл рукой в перчатке по развеваемым "
+                                            "ветром волосам, убирая их со Своего смуглого лица. Ветер теребил "
+                                            "гребни на шлемах Громовых Воинов. – Сагиттар, – произнёс Император "
+                                            "голосом, который перекрыл гул брони."},
+            {"speaker": "ИМПЕРАТОР", "text": "Сагиттар,"},
+            {"speaker": "NARRATOR", "text": "Сагиттар, чей шлем украшал расправивший крылья орёл, повернулся "
+                                            "к своему сеньору:"},
+            {"speaker": "NARRATOR", "text": "Да, да, – Лэнд махнул рукой Кровавому Ангелу замолчать."},
+            {"speaker": "ЛЭНД", "text": "Да, да,"},
+            {"speaker": "ЛЭНД", "text": "Шахты – опасные места, где часто происходят утечки природного газа. "
+                                        "Даже устойчивые сервиторы могут пострадать."}])
+        self.assertEqual(problems, ["words read twice (the source has them once): 'Сагиттар,'",
+                                    "words read twice (the source has them once): 'Да, да,'"])
+
+    def test_repetition_the_source_has_and_changed_short_entries_pass(self):
+        src = ("– Дом! Дом! – Ему было много лет, и он помнил каждый из этих долгих лет службы на Марсе. "
+               "– 40! – крикнул он.")
+        self.assertEqual(coverage_problems(src, [
+            {"speaker": "ЖРЕЦ", "text": "Дом!"}, {"speaker": "ЖРЕЦ", "text": "Дом!"},
+            {"speaker": "NARRATOR", "text": "Ему было много лет, и он помнил каждый из этих долгих лет "
+                                            "службы на Марсе."},
+            {"speaker": "ЖРЕЦ", "text": "Сорок!"}, {"speaker": "NARRATOR", "text": "крикнул он."}]), [])
+
     def test_locate_passage_finds_the_source_range(self):
         source = "Before text. The first sentence is here. After text."
         start, end = locate_passage(source, _entries("The first sentence is here."))
