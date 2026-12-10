@@ -358,6 +358,17 @@ def guide_label_for(speaker, guide):
     return matches[0] if own < label or own > label else None
 
 
+def guide_role_candidates(speaker, guide):
+    """Guide labels that list `speaker` among their names when guide_label_for does not
+    resolve it: a role or description ("архимандрит", "мальчик") that can mean that
+    character in one scene and someone else in another, so only the passage decides."""
+    key = words(speaker)
+    if (not key or speaker == "NARRATOR" or guide_label_for(speaker, guide)
+            or any(e["label"] == speaker for e in guide or [])):
+        return []
+    return [e["label"] for e in guide or [] if any(words(name) == key for name in e.get("also_called", []))]
+
+
 def guide_label_fixes(entries, guide):
     """Replace speaker labels that are another form of a guide label's name
     (guide_label_for) with that label, in place. Returns {old: new}."""

@@ -216,14 +216,18 @@ def _known_in_book(label, book_word_list):
 def check_lines(lines, book_text, guide=None, aliases=None):
     """Flags for script lines ({speaker, text}, in book order).
 
-    Each flag is {index, kind, reason, speaker, parts}: `speaker` is the suggested
-    label (None when unknown), `parts` a suggested split ({speaker, text}; speaker None
-    where the user has to choose). Kinds: narration_as_character, speech_in_narration,
-    mixed_line, attribution, gender, unknown_label. `aliases` maps a label to the label
-    whose voice it uses."""
+    Each flag is {index, kind, reason, speaker, parts, paragraph_speakers}: `speaker` is
+    the suggested label (None when unknown), `parts` a suggested split ({speaker, text};
+    speaker None where the user has to choose), `paragraph_speakers` the labels of the
+    other character lines in the book paragraphs of a speech_in_narration line's speech
+    (the same speaker, when the line is the middle of a speech). Kinds:
+    narration_as_character, speech_in_narration, mixed_line, attribution, gender,
+    unknown_label. `aliases` maps a label to the label whose voice it uses."""
     plain = _plain_chars(book_text)[0]
     codes = speech_codes(plain)
     book_words, book_spans = words(plain), word_spans(plain)
+    para_starts = [m.start() for m in _PARAGRAPH.finditer(plain)]
+    line_paras, speech_paras, para_lines = {}, {}, {}
     line_words, line_spans, owner = [], [], []
     for i, line in enumerate(lines):
         ws = words(line.get("text", ""))
@@ -238,6 +242,9 @@ def check_lines(lines, book_text, guide=None, aliases=None):
 
     def code(book_index):
         return codes[book_spans[book_index][0]]
+
+    def paragraph(book_index):
+        return bisect.bisect_right(para_starts, book_spans[book_index][0]) - 1
 
     flags, position = [], 0
     for i, line in enumerate(lines):
@@ -256,9 +263,14 @@ def check_lines(lines, book_text, guide=None, aliases=None):
             kinds.append(last)
         first_known = next(k for k in kinds if k is not None)
         kinds = [first_known if k is None else k for k in kinds]
+        line_paras[i] = {paragraph(b) for b in located if b is not None}
+        speech_paras[i] = {paragraph(b) for b, k in zip(located, kinds) if b is not None and k}
+        for p in line_paras[i]:
+            para_lines.setdefault(p, []).append(i)
 
         def flag(kind, reason, suggested=None, parts=None):
-            flags.append({"index": i, "kind": kind, "reason": reason, "speaker": suggested, "parts": parts})
+            flags.append({"index": i, "kind": kind, "reason": reason, "speaker": suggested, "parts": parts,
+                          "paragraph_speakers": []})
 
         if character and not any(kinds):
             flag("narration_as_character", "the book has no speech marker here: narration?", NARRATOR)
@@ -296,6 +308,12 @@ def check_lines(lines, book_text, guide=None, aliases=None):
             if expected in ("male", "female") and heard and heard != expected:
                 flag("gender", f"the book uses {heard} forms for this speaker; the guide says {expected}")
 
+    for f in flags:
+        if f["kind"] == "speech_in_narration":
+            f["paragraph_speakers"] = sorted({
+                lines[j].get("speaker", "") for p in speech_paras[f["index"]] for j in para_lines.get(p, [])
+                if j != f["index"] and lines[j].get("speaker", "") != NARRATOR})
+
     for label in dict.fromkeys(line.get("speaker", "") for line in lines):
         if (label == NARRATOR or label in (aliases or {}) or tuple(words(label)) in guide_words
                 or _known_in_book(label, book_word_list)):
@@ -306,5 +324,5 @@ def check_lines(lines, book_text, guide=None, aliases=None):
         for i, line in enumerate(lines):
             if line.get("speaker") == label:
                 flags.append({"index": i, "kind": "unknown_label", "reason": reason, "speaker": hint,
-                              "parts": None})
+                              "parts": None, "paragraph_speakers": []})
     return flags

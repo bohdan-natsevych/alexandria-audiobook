@@ -284,6 +284,17 @@ class SpeakerCheckTests(unittest.TestCase):
                        ("ЗЕФОН", "– Я представляю его здесь."))
         self.assertEqual(_flags(lines, book, self.GUIDE), [])
 
+    def test_speech_under_narrator_names_the_other_speakers_of_its_paragraph(self):
+        guide = self.GUIDE + [{"label": "ДИОКЛЕТИАН", "also_called": ["Диоклетиан"], "gender": "male"}]
+        book = ("   –Боги,– сказал Диоклетиан. –Я изучал их предания. Это не просто статуи героев. "
+                "Многие из них изображают ложных богов.\n   Зефон кивнул.\n")
+        lines = _lines(("ДИОКЛЕТИАН", "Боги,"), ("NARRATOR", "– сказал Диоклетиан."),
+                       ("ДИОКЛЕТИАН", "Я изучал их предания."), ("NARRATOR", "Это не просто статуи героев."),
+                       ("ДИОКЛЕТИАН", "Многие из них изображают ложных богов."), ("NARRATOR", "Зефон кивнул."))
+        flags = speaker_checks.check_lines(lines, book, guide)
+        self.assertEqual([(f["index"], f["kind"], f["paragraph_speakers"]) for f in flags],
+                         [(3, "speech_in_narration", ["ДИОКЛЕТИАН"])])
+
     def test_quoted_dialogue_with_a_said_attribution_stays_speech(self):
         book = "   «Привет, – сказал Зефон. – Как дела?»\n"
         lines = _lines(("ЗЕФОН", "Привет,"), ("NARRATOR", "– сказал Зефон."), ("NARRATOR", "– Как дела?"))
@@ -463,6 +474,17 @@ class CharacterGuideTests(unittest.TestCase):
         self.assertEqual(character_guide.merge_name_forms(guide), {})
         self.assertEqual(len(guide), 7)
 
+    def test_role_words_in_also_called_are_candidates_not_aliases(self):
+        guide = [{"label": "ИЕРОНИМА", "also_called": ["архимандрит", "жрица"]},
+                 {"label": "ДАРК", "also_called": ["мальчик"]},
+                 {"label": "ЛЕКС", "also_called": ["мальчик"]},
+                 {"label": "КОНСТАНТИН ВАЛЬДОР", "also_called": ["Вальдор"]}]
+        self.assertEqual(character_guide.guide_role_candidates("АРХИМАНДРИТ", guide), ["ИЕРОНИМА"])
+        self.assertEqual(character_guide.guide_role_candidates("МАЛЬЧИК", guide), ["ДАРК", "ЛЕКС"])
+        self.assertEqual(character_guide.guide_role_candidates("ВАЛЬДОР", guide), [])   # a name form
+        self.assertEqual(character_guide.guide_role_candidates("ИЕРОНИМА", guide), [])
+        self.assertEqual(character_guide.guide_role_candidates("NARRATOR", guide), [])
+
     def test_two_entries_for_one_person_in_one_reply_become_one(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
@@ -518,6 +540,28 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("КЕННЕТ", evidence)
         self.assertNotIn("ANNA", evidence)
         self.assertEqual(review_script.source_evidence([dict(batch[0], src=0)], sources, guide), "")
+
+    def test_batch_hints_list_speaker_checks_and_role_labels(self):
+        book = ("   –Я изучал их предания. Это не просто статуи героев. Многие из них изображают ложных "
+                "богов,– сказал Диоклетиан.\n   – Дом, – произнёс архимандрит.\n")
+        guide = [{"label": "ДИОКЛЕТИАН", "also_called": ["Диоклетиан"], "gender": "male"},
+                 {"label": "ИЕРОНИМА", "also_called": ["архимандрит"], "gender": "female"}]
+        entries = [structure_entry(SCENE_BREAK)] + [
+            {"speaker": s, "text": t, "instruct": "n"} for s, t in (
+                ("ДИОКЛЕТИАН", "Я изучал их предания."), ("NARRATOR", "Это не просто статуи героев."),
+                ("ДИОКЛЕТИАН", "Многие из них изображают ложных богов,"), ("NARRATOR", "– сказал Диоклетиан."),
+                ("АРХИМАНДРИТ", "Дом,"), ("NARRATOR", "– произнёс архимандрит."))]
+        flags = review_script.speaker_flags(entries, book, guide, {})
+        self.assertEqual(sorted(flags), [2])
+        self.assertEqual(review_script.speaker_flags(entries, "", guide, {}), {})
+        hints = review_script.batch_hints(entries, 1, len(entries), flags, guide)
+        self.assertIn("SPEAKER CHECKS", hints)
+        self.assertIn('entry 2 (NARRATOR) "Это не просто статуи героев."', hints)
+        self.assertIn("ДИОКЛЕТИАН", hints.split("entry 2")[1].splitlines()[0])
+        roles = hints.split("ROLE LABELS")[1]
+        self.assertIn("АРХИМАНДРИТ", roles)
+        self.assertIn("ИЕРОНИМА", roles)
+        self.assertEqual(review_script.batch_hints(entries, 1, 2, flags, guide), "")
 
     def test_saved_guide_entries_for_one_person_are_merged_for_the_review(self):
         tmp = tempfile.mkdtemp()

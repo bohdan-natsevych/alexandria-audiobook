@@ -11,12 +11,13 @@ from book_structure import is_structure
 from generate_script import parse_script_reply
 from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
-from character_guide import guide_label_fixes, merge_name_forms
+from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
+from speaker_checks import check_lines
 
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
 REVIEW_FAILED_PATH = os.path.join(os.path.dirname(__file__), "..", "review_failed.json")
-REVIEW_FORMAT_VERSION = "review-v3"
+REVIEW_FORMAT_VERSION = "review-v4"
 SCRIPT_SOURCES_PATH = os.path.join(os.path.dirname(__file__), "..", "script_sources.json")
 GUIDE_PATH = os.path.join(os.path.dirname(__file__), "..", "character_guide.json")
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
@@ -252,6 +253,75 @@ def _relevant_cast(batch, text, guide):
             or any(named(n) for n in [entry.get("label", "")] + list(entry.get("also_called", [])))]
 
 
+VOICE_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "voice_config.json")
+STATE_PATH = os.path.join(os.path.dirname(__file__), "..", "state.json")
+SPEAKER_CHECKS_HEADER = (
+    "SPEAKER CHECKS (code compared these entries with the dialogue marks of the book: dashes, quotes, "
+    "<code>, +telepathy+; entries are counted from 1 in SCRIPT ENTRIES TO REVIEW). A check can be wrong: "
+    "the SOURCE PASSAGE decides. Where it is right, give the speech to the person who says it, narration "
+    "to NARRATOR, and split an entry that mixes both:")
+ROLE_LABELS_HEADER = ("ROLE LABELS (a role or description can mean a guide character in one scene and "
+                      "someone else in another):")
+
+
+def speaker_flags(entries, book_text, guide, aliases):
+    """{entry index: [speaker_checks flag]} for the script lines (structure records left
+    out), checked against `book_text`; {} without it. The saved source chunks cannot
+    stand in for the book: they lose most paragraph breaks, which mark the dialogue."""
+    if not book_text:
+        return {}
+    index = [i for i, e in enumerate(entries) if not is_structure(e)]
+    flags = {}
+    for f in check_lines([entries[i] for i in index], book_text, guide, aliases):
+        flags.setdefault(index[f["index"]], []).append(f)
+    return flags
+
+
+def _clip(text, limit=70):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def batch_hints(entries, start, end, flags, guide):
+    """Prompt text for the review of entries[start:end]: the speaker checks of its entries
+    and the guide characters its role labels may mean. "" when there is nothing to say."""
+    checks = []
+    for i in range(start, end):
+        entry = entries[i]
+        for f in flags.get(i, []):
+            hint = f'- entry {i - start + 1} ({entry.get("speaker")}) "{_clip(entry.get("text", ""))}": {f["reason"]}'
+            if f.get("speaker"):
+                hint += f"; suggested speaker: {f['speaker']}"
+            if f.get("paragraph_speakers"):
+                hint += "; other speech in this book paragraph is labelled " + ", ".join(f["paragraph_speakers"])
+            if f.get("parts"):
+                hint += "; parts: " + " | ".join(
+                    f'{p["speaker"] or "whose?"}: "{_clip(p["text"], 50)}"' for p in f["parts"])
+            checks.append(hint)
+    roles = []
+    for label in dict.fromkeys(entries[i].get("speaker") for i in range(start, end) if not is_structure(entries[i])):
+        candidates = guide_role_candidates(label or "", guide)
+        if candidates:
+            roles.append(f"- {label}: the guide lists '{label.lower()}' among the names of {', '.join(candidates)}. "
+                         f"Use that label where this passage means that person; keep {label} for anyone else.")
+    parts = []
+    if checks:
+        parts.append(SPEAKER_CHECKS_HEADER + "\n" + "\n".join(checks))
+    if roles:
+        parts.append(ROLE_LABELS_HEADER + "\n" + "\n".join(roles))
+    return "\n\n".join(parts)
+
+
+def _load_book_text():
+    """Text of the book the script was made from (state.json), or "" when it is gone."""
+    path = (_load_json(STATE_PATH) or {}).get("input_file_path")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, TypeError, ValueError):
+        return ""
+
+
 def _load_review_sources():
     """(source chunks saved by generate_script, character guide) - either may be empty."""
     sources = _load_json(SCRIPT_SOURCES_PATH) or {}
@@ -447,9 +517,19 @@ def main():
               f"{len(guide)} characters as review evidence")
     else:
         print("No saved source passages (script_sources.json); reviewing from the script entries alone")
+    # CLAUDE CODE: Speaker checks against the book point each batch at the entries whose
+    # label does not fit the dialogue marks; the review alone left most of these.
+    aliases = {name: cfg["alias_of"] for name, cfg in (_load_json(VOICE_CONFIG_PATH) or {}).items()
+               if isinstance(cfg, dict) and cfg.get("alias_of")}
+    book_text = _load_book_text()
+    flags = speaker_flags(entries, book_text, guide, aliases)
+    if book_text:
+        print(f"Speaker checks: {sum(len(f) for f in flags.values())} hint(s) on {len(flags)} entries")
+    else:
+        print("Book file not found (state.json); reviewing without speaker checks")
 
     fingerprint = _sha({"settings": settings, "entries": entries, "batches": batches,
-                        "sources": source_chunks, "guide": guide})
+                        "sources": source_chunks, "guide": guide, "speaker_flags": flags})
     progress = _load_json(REVIEW_PROGRESS_PATH)
     results = []
     if progress and progress.get("fingerprint") == fingerprint:
@@ -491,8 +571,10 @@ def main():
                 previous_tail = [e for e in entries[max(0, start - 2):start] if not is_structure(e)]
             source_context = None
         evidence = source_evidence(batch, source_chunks, guide)
-        if evidence:
-            source_context = f"{source_context}\n\n{evidence}" if source_context else evidence
+        hints = batch_hints(entries, start, end, flags, guide)
+        for extra in (evidence, hints):
+            if extra:
+                source_context = f"{source_context}\n\n{extra}" if source_context else extra
 
         try:
             corrected = review_batch(
