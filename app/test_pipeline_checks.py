@@ -565,6 +565,29 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(out.getvalue().count("Check:"), 1)
         self.assertIn("ДАРК", out.getvalue())
 
+    def test_saving_keeps_voices_tab_edits_made_during_the_run(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "voice_config.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"ANNA": {"type": "custom"}, "BOB": {"type": "custom"}}, f)
+        saver = generate_personas.VoiceConfigSaver(path)
+        voice_config = saver.load()
+        voice_config["ANNA"] = {"type": "clone", "ref_audio": "a.wav"}
+        # The user edits BOB and adds CAROL in the Voices tab while the run works on ANNA.
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"ANNA": {"type": "custom"}, "BOB": {"type": "design"}, "CAROL": {}}, f)
+        saver.save(voice_config)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"ANNA": {"type": "clone", "ref_audio": "a.wav"},
+                                            "BOB": {"type": "design"}, "CAROL": {}})
+        # A later save writes only what changed since this one.
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"ANNA": {"type": "clone", "ref_audio": "a.wav", "alias_of": "BOB"}}, f)
+        saver.save(voice_config)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["ANNA"]["alias_of"], "BOB")
+
     def test_spelling_alias_cleared_in_the_voices_tab_stays_cleared(self):
         voice_config = {"ДЖАЯ Д'АРК": {}, "ДЖАЯ Д’АРК": {"type": "clone", "alias_source": "spelling"},
                         "ЛЭНД.": {}}

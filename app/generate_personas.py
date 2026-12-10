@@ -4,6 +4,7 @@ import json
 import time
 import re
 import argparse
+import copy
 import shutil
 import tempfile
 import hashlib
@@ -452,6 +453,38 @@ def _append_character_ref(ref_dir, speaker, batch_number, character_data):
     ref["updated_at"] = int(time.time())
     _atomic_json_write(ref, _character_ref_path(ref_dir, speaker))
     return ref
+
+
+class VoiceConfigSaver:
+    """Loads voice_config.json and saves only the speakers this run changed.
+
+    A persona run takes minutes to hours; writing back the whole file it loaded at
+    the start would undo Voices-tab edits made meanwhile (a new alias, a picked clip).
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self._saved = {}
+
+    def _read(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def load(self):
+        data = self._read()
+        self._saved = copy.deepcopy(data)
+        return data
+
+    def save(self, voice_config):
+        current = self._read()
+        for speaker, entry in voice_config.items():
+            if self._saved.get(speaker) != entry:
+                current[speaker] = copy.deepcopy(entry)
+                self._saved[speaker] = copy.deepcopy(entry)
+        _atomic_json_write(current, self.path)
 
 
 def load_character_guide(root):
@@ -1338,13 +1371,8 @@ def main():
     persona_advanced = prompts_cfg.get("persona_advanced_prompt") or PERSONA_ADVANCED_PROMPT
 
     # Load existing voice_config (preserve other fields)
-    voice_config = {}
-    if os.path.exists(voice_config_path):
-        try:
-            with open(voice_config_path, "r", encoding="utf-8") as f:
-                voice_config = json.load(f)
-        except Exception:
-            voice_config = {}
+    voice_saver = VoiceConfigSaver(voice_config_path)
+    voice_config = voice_saver.load()
 
     # Disable compile_codec for persona previews: compilation overhead
     # outweighs benefit for single generations, and subprocess context
@@ -1365,13 +1393,13 @@ def main():
         print(f"Using the character guide ({len(guide)} characters) for persona facts.")
         selected_speakers, auto_aliases = apply_guide_aliases(selected_speakers, samples, voice_config, guide)
         if auto_aliases:
-            _atomic_json_write(voice_config, voice_config_path)
+            voice_saver.save(voice_config)
         report_same_person_candidates(selected_speakers, samples, guide)
     if selected_speakers:
         names = list(dict.fromkeys(list(voice_config) + list(samples)))
         selected_speakers, spelled = apply_same_spelling_aliases(selected_speakers, names, voice_config)
         if spelled:
-            _atomic_json_write(voice_config, voice_config_path)
+            voice_saver.save(voice_config)
 
     if not selected_speakers:
         print("No speakers to process.")
@@ -1415,7 +1443,7 @@ def main():
         # CLAUDE CODE: voice_config is written first. If the process dies
         # between the two writes, the checkpoint lags behind and that speaker
         # is redone; it can never claim a speaker whose voice was not saved.
-        _atomic_json_write(voice_config, voice_config_path)
+        voice_saver.save(voice_config)
         _atomic_json_write(progress, progress_path)
 
     try:
@@ -1451,7 +1479,7 @@ def main():
         print("Progress is saved; run Generate Personas again to resume.")
         sys.exit(1)
 
-    _atomic_json_write(voice_config, voice_config_path)
+    voice_saver.save(voice_config)
     print(f"Updated voice_config saved to {voice_config_path}")
     if failed:
         _atomic_json_write(progress, progress_path)
