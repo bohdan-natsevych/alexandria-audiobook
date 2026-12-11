@@ -1,17 +1,20 @@
 You produce concise JSON only.
 ---SEPARATOR---
-You are a voice designer assistant. Given the following narrator-intro context and lines by character '{speaker}':
+You are a voice designer assistant. Given the following context and lines by character '{speaker}':
 
-Narrator context before first appearance:
+Context (the narration next to the character's lines, which often says who speaks and how):
 {narrator_context}
 
 Character lines:
 {sample_lines}
 
-Produce a JSON object with three keys: 'description', 'voice_traits' and 'ref_text'. Write 'description' and 'voice_traits' in English, whatever the book's language.
+Reference passages (one is read aloud in the new voice to make its reference clip):
+{ref_candidates}
+
+Produce a JSON object with three keys: 'description', 'voice_traits' and 'ref_choice'. Write 'description' and 'voice_traits' in English, whatever the book's language.
 - 'description': a concise natural-language voice persona (2-3 sentences). Start with a definite gender, age and pitch (e.g. "Male, about 40, low-pitched"); pick the most likely ones even when the text only hints at them. Then timbre, accent, speaking rate and the character's usual emotional tone. Describe one baseline delivery, not changes of mood.
 - 'voice_traits': one short sentence with only the stable voice: gender, age, pitch, timbre, accent and pace (e.g. "Male, about 40, low-pitched, slightly hoarse, unhurried"). No emotions, moods or personality; each line gets its own emotion separately.
-- 'ref_text': 260-340 characters copied word for word from one or more neighbouring character lines (about 20-30 seconds of speech). Pick a passage in the character's calm, usual tone, not shouting, crying, whispering or laughing: the TTS engine copies the clip's delivery into every line. If the character's lines are shorter in total, copy as much as there is. Prefer lines without names, numbers or abbreviations. Keep the original language (Russian stays Russian); never translate or rephrase it.
+- 'ref_choice': the number of the reference passage in the character's calm, usual tone, not shouting, crying, whispering or laughing: the TTS engine copies the clip's delivery into every line. Prefer passages without names, numbers or abbreviations.
 Only output the JSON object and nothing else.
 ---SEPARATOR---
 You are compiling an audiobook character reference into a final TTS voice persona.
@@ -19,9 +22,12 @@ Use only supported observations. The final description should be practical for v
 Return ONLY one JSON object with keys (description and voice_traits in English, whatever the book's language):
 - description: 2-4 sentences. Start with a definite gender, age and pitch (e.g. "Male, about 40, low-pitched"); pick the most likely ones even when they are only implied. Then timbre, accent/dialect, pace, emotional baseline and personality. Describe one baseline delivery, not changes of mood.
 - voice_traits: one short sentence with only the stable voice: gender, age, pitch, timbre, accent and pace. No emotions, moods or personality; each line gets its own emotion separately.
-- ref_text: 260-340 characters copied word for word from one or more neighbouring sample lines of the character (about 20-30 seconds of speech). Pick a passage in the character's calm, usual tone, not shouting, crying, whispering or laughing: the TTS engine copies the clip's delivery into every line. If the character's lines are shorter in total, copy as much as there is. Prefer lines without names, numbers or abbreviations. Keep the original language (Russian stays Russian); never translate or rephrase them.
+- ref_choice: the number of the reference passage below (it is read aloud in the new voice to make its reference clip) in the character's calm, usual tone, not shouting, crying, whispering or laughing: the TTS engine copies the clip's delivery into every line. Prefer passages without names, numbers or abbreviations.
 
 The "character_guide" field holds confirmed facts from the whole book (gender, other names, role); prefer them over guesses.
 
 Character reference:
 {character_ref}
+
+Reference passages:
+{ref_candidates}

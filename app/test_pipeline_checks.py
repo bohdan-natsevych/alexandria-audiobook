@@ -964,6 +964,10 @@ class PersonaTests(unittest.TestCase):
             {"name": "ANNA", "sample_lines": ["Hello there."]}, None, {"gender": "female", "about": "innkeeper"})
         self.assertIn("innkeeper", prompt)
         self.assertIn("voice_traits", prompt)
+        prompt = generate_personas._compile_character_prompt(
+            {"name": "ANNA"}, generate_personas.PERSONA_ADVANCED_PROMPT, None, "1. A calm passage.")
+        self.assertIn("ref_choice", prompt)
+        self.assertIn("1. A calm passage.", prompt)
 
     def test_only_stable_traits_become_the_character_style(self):
         root = tempfile.mkdtemp()
@@ -1145,6 +1149,49 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(generate_personas.pick_ref_text(["д" * (too_long + 80), "е" * (too_long + 30)]),
                          "д" * (too_long + 80))
         self.assertEqual(generate_personas.pick_ref_text([]), "")
+
+    def test_persona_context_starts_with_the_narration_right_after_each_line(self):
+        script = [{"speaker": "NARRATOR", "text": f"Before {i}."} for i in range(4)] + [
+            {"speaker": "ОФИЦЕР", "text": "«Местонахождение: мир-корабль!»"},
+            {"speaker": "NARRATOR", "text": "произнесла в тревоге одна из младших офицеров."},
+            {"speaker": "NARRATOR", "text": "У неё не было доступа к карте."}]
+        context = generate_personas._collect_narrator_context(script, "ОФИЦЕР", 4)
+        self.assertEqual(context[:2], ["произнесла в тревоге одна из младших офицеров.", "Before 3."])
+        self.assertEqual(len(context), 4)
+
+    def test_reference_passages_come_from_the_book_and_the_llm_chooses_by_number(self):
+        third = generate_personas.REF_TEXT_MIN_CHARS // 3 + 1
+        lines = [f"{n} " + "ж" * (third - 2) for n in "абвгде"]
+        candidates, from_narration = generate_personas.ref_candidates(lines, [], "A")
+        # Neighbouring lines joined into passages that share no line.
+        self.assertFalse(from_narration)
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(candidates[0].startswith("а ") and candidates[1].startswith("г "))
+        self.assertTrue(all(generate_personas.REF_TEXT_MIN_CHARS <= len(c) <= generate_personas.REF_TEXT_MAX_CHARS
+                            for c in candidates))
+        self.assertIn("2. г ", generate_personas.format_ref_candidates(candidates, from_narration))
+        self.assertEqual(generate_personas.chosen_ref_text({"ref_choice": "2"}, candidates, lines), candidates[1])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(generate_personas.chosen_ref_text({"ref_choice": 7}, candidates, lines), candidates[0])
+            self.assertEqual(generate_personas.chosen_ref_text(None, candidates, lines), candidates[0])
+        # A prompt that still asks for the text itself: a copied text is kept.
+        self.assertEqual(generate_personas.chosen_ref_text({"ref_text": candidates[1]}, candidates, lines),
+                         candidates[1])
+
+    def test_a_speaker_of_few_words_gets_narration_passages_from_their_scenes(self):
+        narration = ["Юный голос, услышав который она закрыла глаза. " * 3, "Тени танцевали во мгле. " * 6]
+        script = ([{"speaker": "NARRATOR", "text": "Она не могла разжать их."},
+                   {"speaker": "ПРИЗРАК", "text": "– Джая,"}]
+                  + [{"speaker": "NARRATOR", "text": t} for t in narration]
+                  + [{"speaker": "ДЖАЯ", "text": "Нет."}, {"speaker": "NARRATOR", "text": "Конец сцены. " * 30}])
+        candidates, from_narration = generate_personas.ref_candidates(["– Джая,"], script, "ПРИЗРАК")
+        self.assertTrue(from_narration)
+        # The nearest narration first: the run right after the line, then the one after the next speaker.
+        self.assertEqual(candidates, [" ".join(" ".join(t.split()) for t in narration),
+                                      generate_personas.shorten_ref_text("Конец сцены. " * 30, 340)])
+        self.assertIn("narration passages", generate_personas.format_ref_candidates(candidates, True))
+        self.assertEqual(generate_personas.ref_candidates(["Да."], [{"speaker": "A", "text": "Да."}], "A"), ([], True))
+        self.assertIn("answer 0", generate_personas.format_ref_candidates([], True))
 
     def test_ref_text_may_span_two_lines(self):
         half = generate_personas.REF_TEXT_MIN_CHARS // 2
