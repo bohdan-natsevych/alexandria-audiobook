@@ -16,7 +16,7 @@ ASR_MODEL = "openai/whisper-large-v3-turbo"
 # VoiceDesign model and part of the LLM, and during rendering the TTS model.
 ASR_DEVICE = "cpu"
 
-_asr = None  # (processor, model, token ids to suppress while decoding)
+_asr = None  # (processor, model, token ids suppressed by default, the same plus every digit token)
 _asr_lock = threading.Lock()
 
 
@@ -46,9 +46,9 @@ def _get_asr():
             processor = WhisperProcessor.from_pretrained(ASR_MODEL)
             model = WhisperForConditionalGeneration.from_pretrained(ASR_MODEL, dtype=torch.float32)
             # suppress_tokens replaces the model's default list (non-speech symbols), so keep it.
-            suppress = sorted(set(model.generation_config.suppress_tokens or [])
-                              | set(digit_token_ids(processor.tokenizer)))
-            _asr = (processor, model.to(ASR_DEVICE).eval(), suppress)
+            default = sorted(set(model.generation_config.suppress_tokens or []))
+            no_digits = sorted(set(default) | set(digit_token_ids(processor.tokenizer)))
+            _asr = (processor, model.to(ASR_DEVICE).eval(), default, no_digits)
     return _asr
 
 
@@ -95,15 +95,19 @@ def speech_windows(audio, sr, max_seconds=28.0, min_seconds=18.0):
     return windows
 
 
-def transcribe(wav_path, language=None, last_seconds=None):
+def transcribe(wav_path, language=None, last_seconds=None, digits=False):
     """What Whisper hears in the clip: the whole clip (heard in windows, see
     speech_windows), or only its last `last_seconds`. Numbers come out spelled
-    as words."""
+    as words, unless `digits` lets Whisper write them as digits.
+
+    CLAUDE CODE: Made to spell out a code such as "KRRJ-1211" or "AL-141-0-CVI-55",
+    Whisper loops on it ("ПЯТЬ-ПЯТЬ-ПЯТЬ..."); with digits allowed it writes the code."""
     import soundfile as sf
     import torch
     import torchaudio
 
-    processor, model, suppress = _get_asr()
+    processor, model, default, no_digits = _get_asr()
+    suppress = default if digits else no_digits
     audio, sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
@@ -130,6 +134,8 @@ _NUMBER_WORDS_LANG = {"russian": "ru", "english": "en", "german": "de", "french"
                       "italian": "it", "portuguese": "pt", "japanese": "ja", "korean": "ko"}
 # A number with an optional written suffix: "426-\u0439", "5-\u0442\u0438", "21st", "2e", "1\u00ba".
 _NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
+# A number written in groups of three digits ("40,000", "200 000"); it is read as one number.
+_DIGIT_GROUPS = re.compile(r"(?<![\d,.])([1-9]\d{0,2})((?:[, \u00a0\u202f]\d{3})+)(?!\d|[,.]\d)")
 # Suffixes that make the number an ordinal (Russian: every suffix except the
 # cardinal case endings, as in "2-\u0445", "5-\u0442\u0438", "7-\u043c\u0438").
 _ORDINAL_SUFFIXES = {"en": {"st", "nd", "rd", "th"}, "fr": {"e", "er", "re", "\u00e8re", "eme", "\u00e8me"},
@@ -139,6 +145,7 @@ _RU_CARDINAL_SUFFIXES = {"\u0445", "\u0443\u0445", "\u0435\u0445", "\u0451\u0445
 # number are a word of their own. Such a number is usually read as an ordinal: a
 # heading that lost its line break ("\u0413\u043b\u0430\u0432\u0430 23\u0420\u0410\u0421\u0421\u0412\u0415\u0422", read "\u0434\u0432\u0430\u0434\u0446\u0430\u0442\u044c \u0442\u0440\u0435\u0442\u044c\u044f"), a year that lost its space.
 _RU_MAX_SUFFIX_LETTERS = 3
+_CYRILLIC = re.compile(r"[\u0400-\u04ff]")
 
 
 def spell_numbers(text, language):
@@ -153,7 +160,16 @@ def spell_numbers(text, language):
     from num2words import num2words
 
     def spell(match):
-        number, suffix = int(match.group(1)), (match.group(2) or "").lower()
+        digits, suffix = match.group(1), (match.group(2) or "").lower()
+        number = int(digits)
+        if lang == "ru" and suffix and not _CYRILLIC.search(suffix):
+            # A code such as "0-CVI": the letters are no Russian ending.
+            return f" {spell(_NUMBER.match(digits))} {match.group(2)} "
+        # Leading zeros are read one by one, as in a code: "0023" -> "zero zero twenty-three".
+        rest = digits.lstrip("0") or "0"
+        if len(rest) < len(digits) and not suffix:
+            spoken = [num2words(0, lang=lang)] * (len(digits) - len(rest)) + [num2words(int(rest), lang=lang)]
+            return " " + " ".join(spoken) + " "
         if lang == "ru" and len(suffix) > _RU_MAX_SUFFIX_LETTERS:
             return f" {num2words(number, lang=lang, to='ordinal')} {match.group(2)} "
         if lang == "ru":
@@ -164,7 +180,36 @@ def spell_numbers(text, language):
         keep = "" if ordinal or lang == "ru" or not suffix else " " + match.group(2)
         return f" {words}{keep} "
 
-    return _NUMBER.sub(spell, str(text or ""))
+    text = _DIGIT_GROUPS.sub(lambda m: m.group(1) + re.sub(r"\D", "", m.group(2)), str(text or ""))
+    return _NUMBER.sub(spell, text)
+
+
+# CLAUDE CODE: Whisper writes the Latin words of a Russian clip in Cyrillic ("Pax Imperialis" ->
+# "пакс империалис"), so Latin letters in Russian text are compared as Russian usually reads
+# them. The comparisons are fuzzy, so a close reading is enough.
+_LATIN_SOUNDS = {"sch": "ш", "tch": "ч", "sh": "ш", "ch": "х", "ph": "ф", "th": "т", "qu": "кв", "ck": "к",
+                 "zh": "ж", "kh": "х", "ts": "ц", "ee": "и", "oo": "у", "ou": "у", "ae": "е", "oe": "е",
+                 "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г", "h": "х", "i": "и",
+                 "j": "дж", "k": "к", "l": "л", "m": "м", "n": "н", "o": "о", "p": "п", "q": "к", "r": "р",
+                 "s": "с", "t": "т", "u": "у", "v": "в", "w": "в", "x": "кс", "y": "и", "z": "з"}
+_LATIN_SOUND = re.compile("|".join(sorted(_LATIN_SOUNDS, key=len, reverse=True)))
+# Latin and Cyrillic letters glued together ("называлосьcruciamen") are two words.
+_ALPHABET_CHANGE = re.compile(r"(?<=[а-я])(?=[a-z])|(?<=[a-z])(?=[а-я])")
+
+
+def latin_to_cyrillic(text):
+    """Lowercase `text` with its Latin letters written in Cyrillic."""
+    text = _ALPHABET_CHANGE.sub(" ", text)
+
+    def sound(match):
+        letters, after = match.group(0), text[match.end():match.end() + 1]
+        if letters == "c" and after in ("e", "i", "y") and after:
+            return "ц"
+        if letters == "e" and (match.start() == 0 or not text[match.start() - 1].isalpha()):
+            return "э"
+        return _LATIN_SOUNDS[letters]
+
+    return _LATIN_SOUND.sub(sound, text)
 
 
 def _normalize(text, language=None):
@@ -173,6 +218,8 @@ def _normalize(text, language=None):
     # CLAUDE CODE: An apostrophe inside a word (a stress mark in invented names,
     # "Винде'канна") joins it; Whisper writes such a word as one.
     text = re.sub(r"(?<=\w)['\u2019\u02bc](?=\w)", "", text)
+    if language == "russian":
+        text = latin_to_cyrillic(text)
     text = re.sub(r"[^\w\s]", " ", text)
     return " ".join(text.split())
 

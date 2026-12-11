@@ -1826,6 +1826,52 @@ class ClipCheckTests(unittest.TestCase):
         self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
         # Letters glued to a number beyond an ending are a word; such a number is read as an ordinal.
         self.assertEqual(ref_check._normalize("Глава 23РАССВЕТ", "russian"), "глава двадцать третий рассвет")
+        # Digit groups are one number; leading zeros and the letters of a code are read one by one.
+        self.assertEqual(ref_check._normalize("Warhammer 40,000 и 200 000", "russian"),
+                         "вархаммер сорок тысяч и двести тысяч")
+        self.assertEqual(ref_check._normalize("AL-141-0-CVI-55-(0023)", "russian"),
+                         "ал сто сорок один ноль кви пятьдесят пять ноль ноль двадцать три")
+
+    def test_latin_words_match_their_cyrillic_transcript(self):
+        # Real accepted renders of example1.txt: Whisper writes Latin words in Cyrillic.
+        problem = clip_check.whole_line_problem
+        self.assertEqual(problem("Император покорил всех и Pax Imperialis поднялся из руин.",
+                                 "Император покорил всех, и Пакс Империалис поднялся из руин.", 5.0, "russian"), "")
+        self.assertEqual(problem("В богохульных текстах, погребённых в Гексархионских хранилищах, оно называлосьcruciamen.",
+                                 "В богохульных текстах, погребенных в гексархионских хранилищах, оно называлось «круциамен».",
+                                 7.0, "russian"), "")
+        self.assertEqual(problem("Warhammer 40,000 всегда был о том, что всё рушится на части.",
+                                 "Вор Хаммерд Сорок Тысяч всегда был о том, что все рушится на части.", 6.0, "russian"), "")
+        self.assertEqual(problem("Император покорил всех и Pax Imperialis поднялся из руин.",
+                                 "Император покорил всех, и Пакс Империалис Чарли поднялся из руин.", 5.0, "russian"),
+                         "extra words")
+
+    def test_lines_with_codes_are_heard_with_digits(self):
+        self.assertEqual([clip_check.has_code(t) for t in (
+            "KRRJ-1211 (F) приказал", "Альфа-Ро-25 видел", "о проходе HG-245-12-12?", "в 426-й раз",
+            "Глава 24СМЕРТЬ МЕЧТЫ", "не больше 5-ти", "Warhammer 40,000")],
+            [True, True, True, False, False, False, False])
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        path = os.path.join(out, "clip.wav")
+        sf.write(path, np.zeros(16000 * 5, dtype=np.float32), 16000)
+        line = "KRRJ-1211 (F) приказал остановиться."
+        with mock.patch.object(ref_check, "transcribe", return_value="KRRJ-1211 (F) приказал остановиться") as hear:
+            self.assertTrue(clip_check.check_clip(path, line, "russian", whole=True)[0])
+            clip_check.check_clip(path, "Он приказал всем остановиться.", "russian")
+        self.assertEqual([c.kwargs["digits"] for c in hear.call_args_list], [True, False])
+        # Real renders of example1.txt: Whisper groups a code's digits its own way, so the digits of a
+        # line with a code are left out on both sides; the clip may still be as long as the whole line.
+        problem = clip_check.whole_line_problem
+        self.assertEqual(problem("– произнесла AL-141-0-CVI-55-(0023).", "Произнесла АЛ-10410CVI-55-0023.",
+                                 7.5, "russian"), "")
+        self.assertEqual(problem("Эхо-Эхо-71 задумался.", "Эхо-эхо 71 задумался.", 2.5, "russian"), "")
+        self.assertEqual(problem("существо. AL-141-0-CVI-55-(0023)запустила в своих замедленных мозговых процессах",
+                                 "существо. AL-1410CVI-55-0023 запустила в своих замедленных мозговых процессах",
+                                 6.0, "russian"), "")
+        self.assertEqual(problem("существо. AL-141-0-CVI-55-(0023)запустила в своих замедленных мозговых процессах",
+                                 "существо. AL-1410CVI-55-0023 запустила мозговых процессах", 6.0, "russian"),
+                         "misses words")
 
     def test_text_match_scores_a_long_reference_text_by_its_differences(self):
         # A child's lisp spelled out in the book; Whisper writes the words it hears in normal spelling.
