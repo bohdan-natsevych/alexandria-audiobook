@@ -47,11 +47,11 @@ RULES:
    → MARCUS: "There is nothing to tell," → NARRATOR: "said Marcus, unable to meet her gaze."
 
 5. NARRATOR GROUPING: Keep consecutive narrator text in ONE entry unless the emotional tone genuinely shifts. Do not split narration sentence-by-sentence.
-   EXCEPTION: Book titles, author names, dedications, chapter numbers, chapter titles, and other front-matter or structural text must each be their own separate entry — they are distinct items, not continuous narration. A bare chapter number ("1", "CHAPTER THREE") and its chapter title ("SPADE & ARCHER") may be combined into one entry ("1 SPADE & ARCHER").
+   EXCEPTION: Book titles, author names, dedications and other front matter must each be their own separate entry — they are distinct items, not continuous narration.
 
 6. TEXT FORMATTING:
-   - No bracket sounds ([gasps], <sigh>). Use real words: "Ah!", "Oh!", "Haha!", "Haah...", "Mmm..."
-   - Convert for TTS: "Chapter I" → "Chapter One", "Dr." → "Doctor", "Mr." → "Mister", "&" → "and", "3rd" → "third"
+   - Never ADD sound tags ([gasps], <sigh>) to "text". Marks the SOURCE TEXT itself has (e.g. <words in angle brackets> or +words between plus signs for machine or telepathic speech) are copied as they are.
+   - Copy numbers, abbreviations and symbols exactly as written ("Dr.", "3rd", "&", "1941"); never spell them out.
    - Preserve internal quotation marks (quoted letters, foreign terms, emphasis) — only remove outermost dialogue quotes.
    - Characters reading documents aloud: attribute to the reader, not the document's author.
    - Non-human characters: describe through NARRATOR, no speaking lines.
@@ -59,7 +59,7 @@ RULES:
 7. INSTRUCT GUIDELINES:
    The TTS engine performs each "instruct" as a director's note for its line (it reads "[instruct] text") and follows every word of it.
    The words in parentheses and the quoted examples below illustrate each rule; they are not lists to choose from. Use any wording that fits the line, and apply each rule to every wording similar to its examples.
-   Layer up to three dimensions — EMOTIONAL TONE (furious, fearful, triumphant), DELIVERY (whispered, shouted, clipped, measured, through tears, laughing while speaking), VOCAL QUALITY (voice cracking, gravelly, breathy). Not every line needs all three.
+   Layer up to three dimensions — EMOTIONAL TONE (furious, fearful, triumphant), DELIVERY (whispered, shouted, clipped, measured, through tears, laughing while speaking), VOCAL QUALITY of this moment (voice cracking, breathless, hoarse from shouting). Not every line needs all three. Never describe the speaker's permanent timbre (deep, gravelly, high-pitched): the voice's reference clip sets it.
    - NARRATOR default: "Professional audiobook narration, neutral and even." Shift only at scene-level tone changes and hold across consecutive entries.
    - CHARACTER: Lean into the line's emotional grain. Be direct — no weak qualifiers ("slightly", "a bit").
    - Describe the VOICE, not the body. "Shocked, voice breaking." NOT "Trembling with shock."
