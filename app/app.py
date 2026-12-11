@@ -424,6 +424,7 @@ class GeneratePersonasRequest(BaseModel):
     advanced: bool = False
     batch_size: int = 40
     speakers: List[str] = []  # CLAUDE CODE: only these speakers; empty = every speaker
+    discovery_only: bool = False  # CLAUDE CODE: advanced discovery only (generate_personas --discovery-only)
 
 class PreparerConfig(BaseModel):
     audio_filename: str
@@ -1040,6 +1041,8 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     """
     if process_state["persona"]["running"]:
         raise HTTPException(status_code=400, detail="Persona generation already running")
+    if request.discovery_only and not request.advanced:
+        raise HTTPException(status_code=400, detail="discovery_only needs advanced")
 
     # CLAUDE CODE: generate_personas.py takes the list comma-separated and
     # silently skips names that are not speakers of the script lines.
@@ -1060,10 +1063,13 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     if request.advanced:
         batch_size = max(1, min(int(request.batch_size or 40), 200))
         command.extend(["--advanced", "--batch-size", str(batch_size)])
+        if request.discovery_only:
+            command.append("--discovery-only")
     if request.speakers:
         command.extend(["--speakers", ",".join(request.speakers)])
     background_tasks.add_task(run_process, command, "persona")
-    return {"status": "started", "advanced": request.advanced, "speakers": request.speakers}
+    return {"status": "started", "advanced": request.advanced, "speakers": request.speakers,
+            "discovery_only": request.discovery_only}
 
 
 @app.post("/api/cancel_persona")

@@ -925,6 +925,40 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("АРХИМАНДРИТ", out.getvalue())
         self.assertNotIn("ПЁС ВОЙНЫ", out.getvalue())
 
+    def test_discovery_only_run_leaves_compilation_to_the_next_run(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        prompts = []
+
+        def create(**kwargs):
+            prompt = kwargs["messages"][-1]["content"]
+            prompts.append(prompt)
+            content = ('{"description": "A calm man.", "ref_text": "Hello there.", "voice_traits": "calm"}'
+                       if "compiling an audiobook character reference" in prompt
+                       else '{"characters": [{"name": "A", "gender": "male"}]}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content=content))])
+
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        script = [{"speaker": "A", "text": "Hello there."}, {"speaker": "NARRATOR", "text": "He said."}]
+        progress = {"discovery_batches_done": 0, "speakers_done": []}
+
+        def run(compile_personas):
+            return generate_personas.run_advanced_persona_generation(
+                script, ["A"], {"A": ["Hello there."]}, {}, client, "m", None, root,
+                types.SimpleNamespace(batch_size=40), progress, lambda: None, 100,
+                compile_personas=compile_personas)
+
+        with mock.patch.object(generate_personas, "_save_generated_preview", return_value=True) as save, \
+                mock.patch.object(generate_personas.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(False), 0)
+            self.assertEqual((len(prompts), save.call_count, progress["discovery_batches_done"]), (1, 0, 1))
+            self.assertEqual(run(True), 0)
+        # The second run only compiles: discovery is not repeated.
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("compiling an audiobook character reference", prompts[1])
+        self.assertEqual(progress["speakers_done"], ["A"])
+
     def test_guide_facts_reach_the_compile_prompt(self):
         prompt = generate_personas._compile_character_prompt(
             {"name": "ANNA", "sample_lines": ["Hello there."]}, None, {"gender": "female", "about": "innkeeper"})

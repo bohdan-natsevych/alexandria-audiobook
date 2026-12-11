@@ -1034,8 +1034,9 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
 
 
 def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None, narrator_description="",
-                                    design_opts=None, guide=None):
-    """Returns the number of speakers whose voice preview could not be generated."""
+                                    design_opts=None, guide=None, compile_personas=True):
+    """Returns the number of speakers whose voice preview could not be generated.
+    With compile_personas False it stops after discovery (see --discovery-only)."""
     ref_dir = os.path.join(root, "persona_refs")
     os.makedirs(ref_dir, exist_ok=True)
 
@@ -1109,6 +1110,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         progress["discovery_batches_done"] = batch_number
         checkpoint()
 
+    if not compile_personas:
+        return 0
     print("Compiling character reference files into final voice personas.")
     failed = 0
     for speaker in selected_speakers:
@@ -1343,7 +1346,16 @@ def main():
     parser.add_argument("--batch-size", type=int, default=40, help="Script entries per advanced discovery batch")
     parser.add_argument("--speakers", default="", help="Optional comma-separated speaker allowlist")
     parser.add_argument("--narration-window", type=int, default=4, help="How many preceding narrator lines to include as intro context")
+    # CLAUDE CODE: Discovery needs only the LLM, so it can run with the LLM alone on
+    # the GPU; its checkpoint stays, and the next run compiles the personas and
+    # designs their voices (LLM and voice design server sharing the GPU).
+    parser.add_argument("--discovery-only", action="store_true",
+                        help="With --advanced: run only the discovery batches; the next run with the same "
+                             "settings compiles the personas and designs their voices")
     args = parser.parse_args()
+    if args.discovery_only and not args.advanced:
+        print("Error: --discovery-only needs --advanced.")
+        sys.exit(1)
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     voice_config_path = os.path.join(root, "voice_config.json")
@@ -1432,7 +1444,8 @@ def main():
     # design server stops the run before any LLM work.
     from audiocpp_design import DesignError
     try:
-        engine.check_voice_design()
+        if not args.discovery_only:
+            engine.check_voice_design()
     except DesignError as e:
         print(f"ERROR: {e}")
         sys.exit(1)
@@ -1489,6 +1502,7 @@ def main():
                 narrator_description=narrator_description,
                 design_opts=design_opts,
                 guide=guide,
+                compile_personas=not args.discovery_only,
             )
         else:
             failed = run_basic_persona_generation(
@@ -1504,6 +1518,11 @@ def main():
 
     voice_saver.save(voice_config)
     print(f"Updated voice_config saved to {voice_config_path}")
+    if args.discovery_only:
+        _atomic_json_write(progress, progress_path)
+        print("Discovery done. Run Generate Personas (Advanced, same batch size) again to compile "
+              "the personas and design their voices.")
+        return
     if failed:
         _atomic_json_write(progress, progress_path)
         print(f"Error: {failed} speaker(s) did not get a generated voice. "

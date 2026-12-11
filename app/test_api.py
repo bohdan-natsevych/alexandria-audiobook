@@ -598,6 +598,14 @@ def test_generate_personas_rejects_unknown_speakers():
         raise TestFailure(f"Expected the unknown speaker in the error, got {r.text}")
 
 
+def test_generate_personas_discovery_only_needs_advanced():
+    # CLAUDE CODE: Rejected before the run starts, so no persona generation begins.
+    r = post("/api/generate_personas", json={"discovery_only": True})
+    assert_status(r, 400)
+    if "advanced" not in r.text:
+        raise TestFailure(f"Expected the reason in the error, got {r.text}")
+
+
 # ── Section 7: Chunks ───────────────────────────────────────
 
 def test_get_chunks():
@@ -1500,6 +1508,7 @@ def run_all_tests():
     run_test("ref_check_without_open_check_400", test_ref_check_without_open_check_400)
     run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)
     run_test("generate_personas_rejects_unknown_speakers", test_generate_personas_rejects_unknown_speakers)
+    run_test("generate_personas_discovery_only_needs_advanced", test_generate_personas_discovery_only_needs_advanced)
 
     section("Chunks")
     run_test("get_chunks", test_get_chunks)
