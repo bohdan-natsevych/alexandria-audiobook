@@ -1114,6 +1114,27 @@ class RuStressTests(unittest.TestCase):
         self.assertEqual(ru_stress.prepare("OK, 42!", overrides={}, accentize=self.fake({})), "OK, 42!")
 
 
+class TaskLogTests(unittest.TestCase):
+    def test_task_output_is_saved_to_a_log_file(self):
+        import sys
+        import app as app_module
+        logs_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, logs_dir)
+        state = {"running": False, "logs": []}
+        with mock.patch.object(app_module, "TASK_LOGS_DIR", logs_dir), \
+                mock.patch.dict(app_module.process_state, {"_test_task": state}):
+            app_module.run_process([sys.executable, "-c", "print('Глава 1'); print(); print('rejected (attempt 1)')"],
+                                   "_test_task")
+        [name] = os.listdir(logs_dir)
+        self.assertTrue(name.startswith("_test_task_") and name.endswith(".log"))
+        with open(os.path.join(logs_dir, name), encoding="utf-8") as f:
+            lines = [line.split(" ", 1)[1] for line in f.read().splitlines()]
+        self.assertTrue(lines[0].startswith("$ "))
+        self.assertEqual(lines[1:], ["Глава 1", "rejected (attempt 1)", "Task _test_task completed successfully."])
+        self.assertEqual(state["logs"], lines[1:])
+        self.assertFalse(state["running"])
+
+
 class EpubTextTests(unittest.TestCase):
     def test_document_title_is_not_book_text(self):
         import app as app_module

@@ -454,35 +454,57 @@ process_state = {
     "batch_preparer": {"running": False, "logs": [], "cancel": False, "tasks": [], "current_task_idx": -1},
 }
 
+TASK_LOGS_DIR = os.path.join(ROOT_DIR, "logs")
+
+
+def _log_line(text):
+    return f"{time.strftime('%H:%M:%S')} {text}\n"
+
+
 def run_process(command: List[str], task_name: str):
-    """Run a subprocess and stream its output into process_state logs."""
+    """Run a subprocess and stream its output into process_state logs.
+
+    CLAUDE CODE: The output is also saved to logs/<task>_<start time>.log, with the
+    time of each line: the in-memory logs keep only the last lines and are gone after
+    a restart."""
     state = process_state[task_name]
     state["running"] = True
     state["logs"] = []
 
     logger.info(f"Starting task {task_name}: {' '.join(command)}")
+    os.makedirs(TASK_LOGS_DIR, exist_ok=True)
+    log_path = os.path.join(TASK_LOGS_DIR, f"{task_name}_{time.strftime('%Y%m%d_%H%M%S')}.log")
 
-    try:
-        return_code = _stream_subprocess_to_logs(command, BASE_DIR, state)
+    with open(log_path, "a", encoding="utf-8") as log_file:
+        log_file.write(_log_line(f"$ {' '.join(command)}"))
 
-        if state.get("cancel"):
-            state["logs"].append(f"Task {task_name} cancelled.")
-        elif return_code == 0:
-            state["logs"].append(f"Task {task_name} completed successfully.")
-        else:
-            state["logs"].append(f"Task {task_name} failed with return code {return_code}.")
+        def finish(message):
+            state["logs"].append(message)
+            log_file.write(_log_line(message))
 
-    except Exception as e:
-        logger.error(f"Error running {task_name}: {e}")
-        state["logs"].append(f"Error: {str(e)}")
-    finally:
-        state["process"] = None
-        state["running"] = False
+        try:
+            return_code = _stream_subprocess_to_logs(command, BASE_DIR, state, log_file=log_file)
+
+            if state.get("cancel"):
+                finish(f"Task {task_name} cancelled.")
+            elif return_code == 0:
+                finish(f"Task {task_name} completed successfully.")
+            else:
+                finish(f"Task {task_name} failed with return code {return_code}.")
+
+        except Exception as e:
+            logger.error(f"Error running {task_name}: {e}")
+            finish(f"Error: {str(e)}")
+        finally:
+            state["process"] = None
+            state["running"] = False
 
 
 
-def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_prefix: str = "", max_logs: int = 5000) -> int:
-    """Run a subprocess, appending its merged stdout/stderr into state['logs'].
+def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_prefix: str = "", max_logs: int = 5000,
+                               log_file=None) -> int:
+    """Run a subprocess, appending its merged stdout/stderr into state['logs'] (and to
+    log_file, if given, every line with its time).
 
     Uses a reader thread + Queue so the drain loop can check state['cancel']
     between reads without any platform-specific I/O multiplexing (e.g. no
@@ -533,6 +555,9 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
         if log_line:
             entry = f"{log_prefix}{log_line}" if log_prefix else log_line
             state["logs"].append(entry)
+            if log_file is not None:
+                log_file.write(_log_line(entry))
+                log_file.flush()
             if len(state["logs"]) > max_logs:
                 state["logs"].pop(0)
 
