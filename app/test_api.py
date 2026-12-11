@@ -627,6 +627,16 @@ def test_generate_personas_discovery_only_needs_advanced():
         raise TestFailure(f"Expected the reason in the error, got {r.text}")
 
 
+def test_generate_personas_compile_only_needs_advanced_alone():
+    # CLAUDE CODE: Rejected before the run starts, so no persona generation begins.
+    for payload, reason in (({"compile_only": True}, "advanced"),
+                            ({"advanced": True, "discovery_only": True, "compile_only": True}, "either")):
+        r = post("/api/generate_personas", json=payload)
+        assert_status(r, 400)
+        if reason not in r.text:
+            raise TestFailure(f"Expected '{reason}' in the error, got {r.text}")
+
+
 # ── Section 7: Chunks ───────────────────────────────────────
 
 def test_get_chunks():
@@ -1531,6 +1541,8 @@ def run_all_tests():
     run_test("ref_check_rejects_unknown_text_choice", test_ref_check_rejects_unknown_text_choice)
     run_test("generate_personas_rejects_unknown_speakers", test_generate_personas_rejects_unknown_speakers)
     run_test("generate_personas_discovery_only_needs_advanced", test_generate_personas_discovery_only_needs_advanced)
+    run_test("generate_personas_compile_only_needs_advanced_alone",
+             test_generate_personas_compile_only_needs_advanced_alone)
 
     section("Chunks")
     run_test("get_chunks", test_get_chunks)

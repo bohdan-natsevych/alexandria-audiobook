@@ -937,7 +937,7 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("АРХИМАНДРИТ", out.getvalue())
         self.assertNotIn("ПЁС ВОЙНЫ", out.getvalue())
 
-    def test_discovery_only_run_leaves_compilation_to_the_next_run(self):
+    def test_discovery_and_compilation_can_each_run_alone(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)
         prompts = []
@@ -955,20 +955,26 @@ class PersonaTests(unittest.TestCase):
         script = [{"speaker": "A", "text": "Hello there."}, {"speaker": "NARRATOR", "text": "He said."}]
         progress = {"discovery_batches_done": 0, "speakers_done": []}
 
-        def run(compile_personas):
+        def run(stop_after):
             return generate_personas.run_advanced_persona_generation(
                 script, ["A"], {"A": ["Hello there."]}, {}, client, "m", None, root,
                 types.SimpleNamespace(batch_size=40), progress, lambda: None, 100,
-                compile_personas=compile_personas)
+                stop_after=stop_after)
 
         with mock.patch.object(generate_personas, "_save_generated_preview", return_value=True) as save, \
                 mock.patch.object(generate_personas.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(run(False), 0)
+            self.assertEqual(run("discovery"), 0)
             self.assertEqual((len(prompts), save.call_count, progress["discovery_batches_done"]), (1, 0, 1))
-            self.assertEqual(run(True), 0)
-        # The second run only compiles: discovery is not repeated.
+            self.assertEqual(run("compile"), 0)
+            # The second run only compiles: discovery is not repeated, no voice is designed.
+            self.assertEqual((len(prompts), save.call_count), (2, 0))
+            self.assertIn("compiling an audiobook character reference", prompts[1])
+            self.assertEqual(progress["compiled"]["A"]["description"], "A calm man.")
+            self.assertTrue(progress["compile_finished"])
+            self.assertEqual(run(None), 0)
+        # The third run designs the voice from the compiled persona, without the LLM.
         self.assertEqual(len(prompts), 2)
-        self.assertIn("compiling an audiobook character reference", prompts[1])
+        self.assertEqual(save.call_args.args[4], "A calm man.")
         self.assertEqual(progress["speakers_done"], ["A"])
 
     def test_guide_facts_reach_the_compile_prompt(self):

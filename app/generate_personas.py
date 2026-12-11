@@ -1151,9 +1151,12 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
 
 
 def run_advanced_persona_generation(script, selected_speakers, samples, voice_config, client, model_name, engine, root, args, progress, checkpoint, max_tokens, system_prompt=None, advanced_prompt=None, narrator_description="",
-                                    design_opts=None, guide=None, compile_personas=True):
+                                    design_opts=None, guide=None, stop_after=None):
     """Returns the number of speakers whose voice preview could not be generated.
-    With compile_personas False it stops after discovery (see --discovery-only)."""
+    stop_after "discovery" stops after the discovery batches (--discovery-only),
+    "compile" after compiling the personas, before any voice design (--compile-only).
+    CLAUDE CODE: Compiled personas are kept in progress["compiled"], so the run that
+    designs their voices, or one resumed after a failed design, makes no LLM call for them."""
     ref_dir = os.path.join(root, "persona_refs")
     os.makedirs(ref_dir, exist_ok=True)
 
@@ -1227,12 +1230,18 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
         progress["discovery_batches_done"] = batch_number
         checkpoint()
 
-    if not compile_personas:
+    if stop_after == "discovery":
         return 0
     print("Compiling character reference files into final voice personas.")
     failed = 0
+    compiled = progress.setdefault("compiled", {})
     for speaker in selected_speakers:
         if speaker in progress["speakers_done"]:
+            continue
+        if speaker in compiled:
+            if stop_after != "compile":
+                failed += not _design_compiled_persona(root, engine, voice_config, ref_dir, speaker,
+                                                       compiled[speaker], design_opts, progress, checkpoint)
             continue
         ref = _load_character_ref(ref_dir, speaker)
         if not ref.get("sample_lines"):
@@ -1283,17 +1292,32 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             print(f"Warning: Empty compiled description for {speaker}, skipping")
             continue
 
-        voice_entry = voice_config.get(speaker, {})
-        voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace('\\\\', '/')
-        voice_config[speaker] = voice_entry
-        if _save_generated_preview(root, engine, voice_config, speaker, description, ref_text, design_opts,
-                                   voice_traits):
-            progress["speakers_done"].append(speaker)
-        else:
-            failed += 1
-        checkpoint()
+        compiled[speaker] = {"description": description, "ref_text": ref_text, "voice_traits": voice_traits}
+        if stop_after == "compile":
+            checkpoint()
+            continue
+        failed += not _design_compiled_persona(root, engine, voice_config, ref_dir, speaker, compiled[speaker],
+                                               design_opts, progress, checkpoint)
         time.sleep(0.5)
+    if stop_after == "compile":
+        # CLAUDE CODE: Tells the notebook that designing the voices needs no LLM.
+        progress["compile_finished"] = True
+        checkpoint()
     return failed
+
+
+def _design_compiled_persona(root, engine, voice_config, ref_dir, speaker, persona, design_opts, progress,
+                             checkpoint):
+    """Design the voice of a compiled persona; True when its voice was saved."""
+    voice_entry = voice_config.get(speaker, {})
+    voice_entry["persona_ref"] = os.path.relpath(_character_ref_path(ref_dir, speaker), root).replace('\\\\', '/')
+    voice_config[speaker] = voice_entry
+    saved = _save_generated_preview(root, engine, voice_config, speaker, persona["description"],
+                                    persona["ref_text"], design_opts, persona.get("voice_traits", ""))
+    if saved:
+        progress["speakers_done"].append(speaker)
+    checkpoint()
+    return saved
 
 
 # _atomic_json_write imported from utils
@@ -1473,10 +1497,20 @@ def main():
     parser.add_argument("--discovery-only", action="store_true",
                         help="With --advanced: run only the discovery batches; the next run with the same "
                              "settings compiles the personas and designs their voices")
+    # CLAUDE CODE: Compilation needs only the LLM too; the next run then designs the
+    # voices with the voice design server alone (no LLM call).
+    parser.add_argument("--compile-only", action="store_true",
+                        help="With --advanced: run discovery and compile the personas, without voice design; "
+                             "the next run with the same settings designs their voices without the LLM")
     args = parser.parse_args()
-    if args.discovery_only and not args.advanced:
-        print("Error: --discovery-only needs --advanced.")
+    for flag, name in ((args.discovery_only, "--discovery-only"), (args.compile_only, "--compile-only")):
+        if flag and not args.advanced:
+            print(f"Error: {name} needs --advanced.")
+            sys.exit(1)
+    if args.discovery_only and args.compile_only:
+        print("Error: use either --discovery-only or --compile-only.")
         sys.exit(1)
+    stop_after = "discovery" if args.discovery_only else "compile" if args.compile_only else None
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     voice_config_path = os.path.join(root, "voice_config.json")
@@ -1565,7 +1599,7 @@ def main():
     # design server stops the run before any LLM work.
     from audiocpp_design import DesignError
     try:
-        if not args.discovery_only:
+        if stop_after is None:
             engine.check_voice_design()
     except DesignError as e:
         print(f"ERROR: {e}")
@@ -1594,7 +1628,8 @@ def main():
     progress = _load_persona_progress(progress_path, fingerprint)
     if progress["discovery_batches_done"] or progress["speakers_done"]:
         print(f"Resuming from checkpoint: {len(progress['speakers_done'])} speaker(s) done, "
-              f"{progress['discovery_batches_done']} discovery batch(es) done")
+              f"{progress['discovery_batches_done']} discovery batch(es) done, "
+              f"{len(progress.get('compiled', {}))} persona(s) compiled")
 
     def checkpoint():
         # CLAUDE CODE: voice_config is written first. If the process dies
@@ -1623,7 +1658,7 @@ def main():
                 narrator_description=narrator_description,
                 design_opts=design_opts,
                 guide=guide,
-                compile_personas=not args.discovery_only,
+                stop_after=stop_after,
             )
         else:
             failed = run_basic_persona_generation(
@@ -1639,10 +1674,14 @@ def main():
 
     voice_saver.save(voice_config)
     print(f"Updated voice_config saved to {voice_config_path}")
-    if args.discovery_only:
+    if stop_after:
         _atomic_json_write(progress, progress_path)
-        print("Discovery done. Run Generate Personas (Advanced, same batch size) again to compile "
-              "the personas and design their voices.")
+        if stop_after == "discovery":
+            print("Discovery done. Run Generate Personas (Advanced, same batch size) again to compile "
+                  "the personas and design their voices.")
+        else:
+            print("Personas compiled. Run Generate Personas (Advanced, same batch size) again with the voice "
+                  "design server to design their voices; it needs no LLM.")
         return
     if failed:
         _atomic_json_write(progress, progress_path)
