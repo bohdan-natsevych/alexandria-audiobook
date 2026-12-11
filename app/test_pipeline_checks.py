@@ -1787,21 +1787,27 @@ class ClipCheckTests(unittest.TestCase):
 
 
 class _Engine:
-    """Writes a short tone for every request; drop_last leaves the last batch item unreported."""
+    """Writes a short tone for every request; drop_last leaves the last batch item unreported.
+    line_by_line reports each batch item through on_item, then calls after_item, as Drama 3 does."""
     mode = "local"
 
     def __init__(self, drop_last=False):
         self.drop_last = drop_last
+        self.line_by_line = False
+        self.after_item = lambda index: None
 
     def generate_voice(self, text, instruct, speaker, voice_config, output_path):
         sf.write(output_path, np.full(2400, 1000, dtype=np.int16), 24000)
         return True
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1):
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
         done = chunks[:-1] if self.drop_last else chunks
         for c in done:
             self.generate_voice(c["text"], "", c["speaker"], voice_config,
                                 os.path.join(output_dir, f"temp_batch_{c['index']}.wav"))
+            if self.line_by_line and on_item:
+                on_item(c["index"])
+                self.after_item(c["index"])
         return {"completed": [c["index"] for c in done], "failed": []}
 
 
@@ -1978,9 +1984,9 @@ class _RecordingEngine(_Engine):
         super().__init__()
         self.calls = []
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1):
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
         self.calls.append(([c["text"] for c in chunks], batch_seed))
-        return super().generate_batch(chunks, voice_config, output_dir, batch_seed)
+        return super().generate_batch(chunks, voice_config, output_dir, batch_seed, on_item)
 
 
 class ClipCheckRenderTests(unittest.TestCase):
@@ -2020,6 +2026,24 @@ class ClipCheckRenderTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return self.pm.render_with_checks(
                 [0, 1, 2], lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=lambda msg: None)
+
+    def test_line_by_line_engine_gets_each_line_checked_while_its_batch_renders(self):
+        checked_before_next = []
+
+        def after_item(index):
+            deadline = time.time() + 2
+            while len(self.wholes) <= len(checked_before_next) and time.time() < deadline:
+                time.sleep(0.01)
+            checked_before_next.append(len(self.wholes))
+        self.pm.engine.line_by_line = True
+        self.pm.engine.after_item = after_item
+        self.bad_checks_left = 1
+        result = self._render()
+        self.assertEqual(checked_before_next[:3], [1, 2, 3])
+        self.assertEqual(result["check_failed"], [])
+        chunks = self.pm.load_chunks()
+        self.assertEqual([(c["status"], c["check"]["ok"]) for c in chunks], [("done", True)] * 3)
+        self.assertEqual(self.pm._unsaved_clips, {})
 
     def test_line_that_ends_early_is_rendered_again_after_the_others(self):
         self.bad_checks_left = 2

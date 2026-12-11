@@ -201,6 +201,9 @@ class ProjectManager:
 
         self.engine = None
         self._chunks_lock = threading.Lock()  # Thread-safe file writes
+        # CLAUDE CODE: {uid: chunk fields} of clips stored as soon as the engine rendered
+        # them, written to chunks.json with the rest of their batch (guarded by _chunks_lock).
+        self._unsaved_clips = {}
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
@@ -267,32 +270,47 @@ class ProjectManager:
                                       "path": os.path.join(self.root_dir, audio_path)})
 
     def _apply_check_result(self, job, ok, heard, error, reason=""):
-        """Store a check result on its line, unless the line was edited or re-rendered meanwhile."""
+        """Store a check result on its line, unless the line was edited or re-rendered meanwhile.
+        A clip whose batch is still rendering gets it in memory (_unsaved_clips)."""
         with self._chunks_lock:
+            unsaved = self._unsaved_clips.get(job["uid"])
+            if unsaved is not None:
+                if self._is_checked_clip(unsaved, job):
+                    self._set_check_result(unsaved, job, ok, heard, error, reason, f"line {job['uid']}")
+                return
             if not os.path.exists(self.chunks_path):
                 return
             chunks = self._read_chunks()
             chunk = next((c for c in chunks if c["uid"] == job["uid"]), None)
-            # CLAUDE CODE: A re-render keeps the file name and, for an unchanged line,
-            # the render_sig; only clip_version tells the checked clip from a newer one.
-            if (chunk is None or chunk.get("status") != "checking"
-                    or chunk.get("audio_path") != job["audio_path"]
-                    or chunk.get("render_sig") != job["render_sig"]
-                    or chunk.get("clip_version") != job["clip_version"]):
+            if chunk is None or not self._is_checked_clip(chunk, job):
                 return
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
-            if error is not None:
-                # A check that cannot run (e.g. Whisper fails to load) leaves the clip unchecked.
-                print(f"Clip check could not run for {line}: {error}")
-                chunk["status"] = "done"
-                chunk["check"] = {"audio": job["audio_path"], "error": error}
-            else:
-                chunk["status"] = "done" if ok else "error"
-                chunk["check"] = {"audio": job["audio_path"], "ok": bool(ok), "heard": heard}
-                if not ok:
-                    chunk["check"]["reason"] = reason or "ends early"
-                    print(f"Clip check: {line} {chunk['check']['reason']}; heard '...{heard[-80:]}'")
+            self._set_check_result(chunk, job, ok, heard, error, reason, line)
             atomic_json_write(chunks, self.chunks_path)
+
+    @staticmethod
+    def _is_checked_clip(fields, job):
+        """True when `fields` (a chunk) still wait for the check of the clip `job` heard.
+        CLAUDE CODE: A re-render keeps the file name and, for an unchanged line,
+        the render_sig; only clip_version tells the checked clip from a newer one."""
+        return (fields.get("status") == "checking"
+                and fields.get("audio_path") == job["audio_path"]
+                and fields.get("render_sig") == job["render_sig"]
+                and fields.get("clip_version") == job["clip_version"])
+
+    @staticmethod
+    def _set_check_result(fields, job, ok, heard, error, reason, line):
+        if error is not None:
+            # A check that cannot run (e.g. Whisper fails to load) leaves the clip unchecked.
+            print(f"Clip check could not run for {line}: {error}")
+            fields["status"] = "done"
+            fields["check"] = {"audio": job["audio_path"], "error": error}
+        else:
+            fields["status"] = "done" if ok else "error"
+            fields["check"] = {"audio": job["audio_path"], "ok": bool(ok), "heard": heard}
+            if not ok:
+                fields["check"]["reason"] = reason or "ends early"
+                print(f"Clip check: {line} {fields['check']['reason']}; heard '...{heard[-80:]}'")
 
     def _release_unchecked(self, jobs):
         """Lines whose check was dropped (cancelled) go back to done, unchecked."""
@@ -545,13 +563,19 @@ class ProjectManager:
         with self._chunks_lock:
             atomic_json_write(chunks, self.chunks_path)
 
-    def _update_chunks_by_uid(self, updates):
-        """Apply {uid: fields} to chunks.json in one locked read-modify-write.
+    def _update_chunks_by_uid(self, updates, unsaved=()):
+        """Apply {uid: fields} to chunks.json in one locked read-modify-write, together
+        with the _unsaved_clips of the uids in `unsaved` (with the check results that
+        arrived meanwhile).
 
         Chunks are found by uid, so rows inserted or deleted meanwhile do not
         receive another row's result. Returns the uids that no longer exist.
         """
         with self._chunks_lock:
+            updates = dict(updates)
+            for uid in unsaved:
+                if uid in self._unsaved_clips:
+                    updates[uid] = self._unsaved_clips.pop(uid)
             if not os.path.exists(self.chunks_path):
                 return set(updates)
             chunks = self._read_chunks()
@@ -1327,8 +1351,47 @@ class ProjectManager:
                     })
             attempted.update(batch_indices)
 
-            # Call batch TTS with single seed
-            batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed)
+            def store(idx):
+                """Move a rendered line's clip into voicelines/; (its chunk fields, its check job or None)."""
+                uid = uid_by_index[idx]
+                temp_path = os.path.join(self.root_dir, f"temp_batch_{idx}.wav")
+                if not os.path.exists(temp_path):
+                    raise FileNotFoundError("Temp audio file not found")
+                if sf.info(temp_path).frames == 0:
+                    os.remove(temp_path)
+                    raise ValueError("Audio has 0 duration")
+                speaker = self._resolve_alias(chunk_by_index[idx].get("speaker", ""), voice_config)
+                audio_path = self._store_clip(temp_path, uid, speaker)
+                text = chunk_by_index[idx].get("text", "")
+                fields, check = self._clip_fields(text, audio_path, render_sigs[idx])
+                return fields, ((uid, audio_path, render_sigs[idx], text, fields["clip_version"]) if check else None)
+
+            # CLAUDE CODE: Engines that render a batch line by line (Drama 3) report each
+            # line when it is done: its clip is stored and its check starts at once, while
+            # the batch renders on. Its fields wait in _unsaved_clips (where a check result
+            # that comes first is applied) and are written to chunks.json with the batch.
+            early = {}  # idx -> its error, or None once its clip was stored
+
+            def on_item(idx):
+                if idx not in uid_by_index or idx not in batch_indices or idx in halves or idx in early:
+                    return
+                try:
+                    fields, job = store(idx)
+                except Exception as e:
+                    early[idx] = str(e)
+                    return
+                with self._chunks_lock:
+                    self._unsaved_clips[uid_by_index[idx]] = fields
+                early[idx] = None
+                if job:
+                    self._submit_checks([job])
+
+            try:
+                batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed,
+                                                      on_item=on_item)
+            except BaseException:
+                self._update_chunks_by_uid({}, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
+                raise
             if halves:
                 batch_results = self._join_halves(batch_results, halves)
 
@@ -1336,22 +1399,20 @@ class ProjectManager:
             check_jobs = []
             for idx in batch_results["completed"]:
                 uid = uid_by_index.get(idx)
-                temp_path = os.path.join(self.root_dir, f"temp_batch_{idx}.wav")
-                if uid is None or not os.path.exists(temp_path):
+                if uid is None:
                     results["failed"].append((idx, "Temp audio file not found"))
-                    if uid:
-                        updates[uid] = {"status": "error"}
                     continue
                 try:
-                    if sf.info(temp_path).frames == 0:
-                        os.remove(temp_path)
-                        raise ValueError("Audio has 0 duration")
-                    speaker = self._resolve_alias(chunk_by_index[idx].get("speaker", ""), voice_config)
-                    audio_path = self._store_clip(temp_path, uid, speaker)
-                    text = chunk_by_index[idx].get("text", "")
-                    updates[uid], check = self._clip_fields(text, audio_path, render_sigs[idx])
-                    if check:
-                        check_jobs.append((uid, audio_path, render_sigs[idx], text, updates[uid]["clip_version"]))
+                    if idx in early:
+                        if early[idx] is not None:
+                            raise RuntimeError(early[idx])
+                        with self._chunks_lock:
+                            audio_path = self._unsaved_clips[uid]["audio_path"]
+                    else:
+                        updates[uid], job = store(idx)
+                        audio_path = updates[uid]["audio_path"]
+                        if job:
+                            check_jobs.append(job)
                     results["completed"].append(idx)
                     results["audio_seconds"] += self._clip_seconds(audio_path)
                     print(f"Chunk {idx} completed: {audio_path}")
@@ -1373,7 +1434,8 @@ class ProjectManager:
                     results["failed"].append((idx, "TTS engine returned no result for this chunk"))
                     updates[uid_by_index[idx]] = {"status": "error"}
 
-            deleted = self._update_chunks_by_uid(updates)
+            deleted = self._update_chunks_by_uid(
+                updates, unsaved=[uid_by_index[i] for i, e in early.items() if e is None])
             for uid in deleted:
                 print(f"Chunk {uid} was deleted while it was rendered; its result was dropped")
             self._submit_checks([job for job in check_jobs if job[0] not in deleted])

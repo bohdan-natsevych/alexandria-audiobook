@@ -929,8 +929,9 @@ class TTSEngine:
             print(f"Error generating Drama 3 clone for '{speaker}': {e}")
             return False
 
-    def _drama3_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1):
-        """Render clone chunks one by one with Drama 3, in the order given."""
+    def _drama3_batch_clone(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
+        """Render clone chunks one by one with Drama 3, in the order given; on_item(index)
+        after each one rendered."""
         results = {"completed": [], "failed": []}
         print(f"Batch [Drama 3]: {len(chunks)} clone chunks, one at a time")
         for chunk in chunks:
@@ -941,6 +942,8 @@ class TTSEngine:
             if self._drama3_generate_clone(chunk["text"], chunk["speaker"], voice_config, output_path,
                                            chunk.get("instruct", ""), seed):
                 results["completed"].append(idx)
+                if on_item:
+                    on_item(idx)
             else:
                 results["failed"].append((idx, "Drama 3 render failed (see the log)"))
         return results
@@ -1195,7 +1198,7 @@ class TTSEngine:
 
     # ── Batch generation ─────────────────────────────────────────
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1):
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1, on_item=None):
         """Generate multiple audio files.
 
         Local mode: uses native list-based batch API for custom voices.
@@ -1207,6 +1210,9 @@ class TTSEngine:
             output_dir: Directory to save output files
             batch_seed: Single seed for all generations; -1 uses each voice's own seed
                 (local clone, LoRA and ESpeech voices) or a random one
+            on_item: Optional callback(index) as soon as one chunk's file is written, for
+                engines that render one chunk at a time (Drama 3); the others report only
+                through the returned lists
 
         Returns:
             dict with 'completed' (list of indices) and 'failed' (list of (index, error) tuples).
@@ -1255,7 +1261,8 @@ class TTSEngine:
         # Process clone voice chunks (batched by speaker in local mode)
         if clone_chunks:
             if self._clone_engine() == "drama3":
-                batch_results = self._drama3_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
+                batch_results = self._drama3_batch_clone(clone_chunks, voice_config, output_dir, batch_seed,
+                                                         on_item)
             elif self._prefer_espeech_clone():
                 batch_results = self._espeech_batch_clone(clone_chunks, voice_config, output_dir, batch_seed)
             elif self._mode == "local":
