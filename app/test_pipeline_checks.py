@@ -427,6 +427,42 @@ class ScriptGenerationTests(unittest.TestCase):
         out = generate_script.generate_chunk_entries(FakeClient(reply), "m", chunk, 1, 1, max_retries=0)
         self.assertEqual(" ".join(e["text"] for e in out).split(), chunk.split())
 
+    def test_rejected_chunk_does_not_stop_the_script_and_is_retried_alone(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        items = [("text", "Alpha one goes here."), ("text", "Beta two goes here.\nGamma line three."),
+                 ("text", "Delta four goes here.")]
+        failing = {"Beta"}
+
+        def reply(messages):
+            source = _source(messages)
+            if any(word in source for word in failing):
+                return json.dumps(_entries("Wrong text entirely.")), "stop"
+            return json.dumps(_entries(*source.split("\n"))), "stop"
+
+        sampling = {"max_tokens": 100, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0,
+                    "presence_penalty": 0, "banned_tokens": []}
+
+        def run(client):
+            with mock.patch.object(generate_script, "SCRIPT_PROGRESS_PATH", os.path.join(tmp, "progress.json")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return generate_script.script_items(
+                    client, "m", items, "fingerprint", None, generate_script.DEFAULT_SYSTEM_PROMPT,
+                    generate_script.DEFAULT_USER_PROMPT, sampling)
+
+        entries = run(FakeClient(reply))
+        self.assertEqual([(e["text"], e["speaker"], e["src"], bool(e.get("_script_failed"))) for e in entries],
+                         [("Alpha one goes here.", "NARRATOR", 0, False), ("Beta two goes here.", "NARRATOR", 1, True),
+                          ("Gamma line three.", "NARRATOR", 1, True), ("Delta four goes here.", "NARRATOR", 2, False)])
+
+        failing.clear()
+        client = FakeClient(reply)
+        entries = run(client)
+        self.assertEqual(client.calls, 1)   # only the chunk that failed
+        self.assertEqual([e["text"] for e in entries], ["Alpha one goes here.", "Beta two goes here.",
+                                                        "Gamma line three.", "Delta four goes here."])
+        self.assertFalse(any(e.get("_script_failed") for e in entries))
+
 
 class CharacterGuideTests(unittest.TestCase):
     def test_failed_section_is_not_marked_done(self):
