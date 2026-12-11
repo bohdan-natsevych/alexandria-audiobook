@@ -2218,6 +2218,33 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
 
+    def test_check_results_reach_readers_at_once_and_the_file_in_one_write(self):
+        release = threading.Event()
+
+        def check(path, text, language, whole):
+            release.wait(5)
+            return True, text, ""
+
+        self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=check)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+            tag = self.pm.chunks_tag()
+            with mock.patch.object(project, "atomic_json_write", wraps=project.atomic_json_write) as write:
+                release.set()
+                self.pm.clip_checker.wait()
+            self.assertEqual(write.call_count, 0)
+            # Not in the file yet, but in every read and in the Editor's tag.
+            with open(self.pm.chunks_path, encoding="utf-8") as f:
+                self.assertEqual([c["status"] for c in json.load(f)], ["checking"] * 3)
+            self.assertEqual([c["status"] for c in self.pm.load_chunks()], ["done"] * 3)
+            self.assertNotEqual(self.pm.chunks_tag(), tag)
+            with mock.patch.object(project, "atomic_json_write", wraps=project.atomic_json_write) as write:
+                self.pm._save_check_results()
+            self.assertEqual(write.call_count, 1)
+        with open(self.pm.chunks_path, encoding="utf-8") as f:
+            self.assertEqual([c["status"] for c in json.load(f)], ["done"] * 3)
+        self.assertEqual((self.pm._unsaved_checks, self.pm._check_save_timer), ({}, None))
+
     def test_checks_run_on_the_configured_cpu_threads(self):
         for threads, expected in ((0, []), (2, [2, 2, 2])):
             self._config(check_clips=True, check_threads=threads)

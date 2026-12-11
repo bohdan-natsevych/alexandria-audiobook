@@ -194,6 +194,8 @@ class ExportBlocked(Exception):
 
 # CLAUDE CODE: Part of chunks_tag: code changes take effect only with a restart.
 _PROCESS_TAG = uuid.uuid4().hex
+# CLAUDE CODE: Longest time a clip check result waits in memory for a chunks.json write.
+CHECK_RESULT_SAVE_SECONDS = 60
 
 
 class ProjectManager:
@@ -213,6 +215,14 @@ class ProjectManager:
         # CLAUDE CODE: {uid: chunk fields} of clips stored as soon as the engine rendered
         # them, written to chunks.json with the rest of their batch (guarded by _chunks_lock).
         self._unsaved_clips = {}
+        # CLAUDE CODE: Check results for clips already in chunks.json: {uid: [job, ok, heard,
+        # error, reason, reported]}. _read_chunks applies them to every read, so readers see them at
+        # once; the file gets them with its next write, at the latest CHECK_RESULT_SAVE_SECONDS
+        # after the first one (_save_check_results), instead of a ~5 MB write per result. Results
+        # lost in a crash leave their lines "checking", and resume_interrupted_checks checks them again.
+        self._unsaved_checks = {}
+        self._unsaved_checks_version = 0   # part of chunks_tag
+        self._check_save_timer = None
         # CLAUDE CODE: Whisper checks of rendered clips (clip_check.py), on a background thread.
         self.clip_checker = clip_check.ClipChecker(self._apply_check_result)
 
@@ -281,7 +291,8 @@ class ProjectManager:
 
     def _apply_check_result(self, job, ok, heard, error, reason=""):
         """Store a check result on its line, unless the line was edited or re-rendered meanwhile.
-        A clip whose batch is still rendering gets it in memory (_unsaved_clips)."""
+        A clip whose batch is still rendering gets it in its batch's fields (_unsaved_clips),
+        any other in _unsaved_checks."""
         with self._chunks_lock:
             unsaved = self._unsaved_clips.get(job["uid"])
             if unsaved is not None:
@@ -290,13 +301,34 @@ class ProjectManager:
                 return
             if not os.path.exists(self.chunks_path):
                 return
-            chunks = self._read_chunks()
-            chunk = next((c for c in chunks if c["uid"] == job["uid"]), None)
+            self._unsaved_checks[job["uid"]] = [job, ok, heard, error, reason, False]
+            self._unsaved_checks_version += 1
+            if self._check_save_timer is None:
+                self._check_save_timer = threading.Timer(CHECK_RESULT_SAVE_SECONDS, self._save_check_results)
+                self._check_save_timer.daemon = True
+                self._check_save_timer.start()
+
+    def _merge_unsaved_checks(self, chunks):
+        """Apply _unsaved_checks to `chunks` (just read from chunks.json); caller holds _chunks_lock."""
+        by_uid = {c["uid"]: c for c in chunks}
+        for uid, entry in self._unsaved_checks.items():
+            job, ok, heard, error, reason, reported = entry
+            chunk = by_uid.get(uid)
             if chunk is None or not self._is_checked_clip(chunk, job):
-                return
+                continue
             line = f"line #{chunk.get('id', 0) + 1} ({chunk.get('speaker', '')})"
-            self._set_check_result(chunk, job, ok, heard, error, reason, line)
-            atomic_json_write(chunks, self.chunks_path)
+            self._set_check_result(chunk, job, ok, heard, error, reason, line, report=not reported)
+            entry[5] = True
+
+    def _save_check_results(self):
+        """Write the results in _unsaved_checks to chunks.json."""
+        with self._chunks_lock:
+            if self._check_save_timer is not None:
+                self._check_save_timer.cancel()
+                self._check_save_timer = None
+            if self._unsaved_checks and os.path.exists(self.chunks_path):
+                atomic_json_write(self._read_chunks(), self.chunks_path)
+            self._unsaved_checks.clear()
 
     @staticmethod
     def _is_checked_clip(fields, job):
@@ -309,10 +341,11 @@ class ProjectManager:
                 and fields.get("clip_version") == job["clip_version"])
 
     @staticmethod
-    def _set_check_result(fields, job, ok, heard, error, reason, line):
+    def _set_check_result(fields, job, ok, heard, error, reason, line, report=True):
         if error is not None:
             # A check that cannot run (e.g. Whisper fails to load) leaves the clip unchecked.
-            print(f"Clip check could not run for {line}: {error}")
+            if report:
+                print(f"Clip check could not run for {line}: {error}")
             fields["status"] = "done"
             fields["check"] = {"audio": job["audio_path"], "error": error}
         else:
@@ -320,7 +353,8 @@ class ProjectManager:
             fields["check"] = {"audio": job["audio_path"], "ok": bool(ok), "heard": heard}
             if not ok:
                 fields["check"]["reason"] = reason or "ends early"
-                print(f"Clip check: {line} {fields['check']['reason']}; heard '...{heard[-80:]}'")
+                if report:
+                    print(f"Clip check: {line} {fields['check']['reason']}; heard '...{heard[-80:]}'")
 
     def _release_unchecked(self, jobs):
         """Lines whose check was dropped (cancelled) go back to done, unchecked."""
@@ -508,6 +542,7 @@ class ProjectManager:
             seen.add(chunk["uid"])
         if changed:
             atomic_json_write(chunks, self.chunks_path)
+        self._merge_unsaved_checks(chunks)
         return chunks
 
     def load_chunks(self):
@@ -809,8 +844,9 @@ class ProjectManager:
 
     def chunks_tag(self):
         """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's
-        code, chunks.json, the voice settings and every voice's reference files, the TTS
-        config and the approved pronunciations, from their file stats. Taken before
+        code, chunks.json and the check results not written to it yet, the voice settings and
+        every voice's reference files, the TTS config and the approved pronunciations, from
+        their file stats. Taken before
         refresh_stale, an equal tag later means an equal result; a file changed in
         between gives the next call another tag."""
         import ru_stress
@@ -833,7 +869,7 @@ class ProjectManager:
                 if path:
                     stats.append(stat(path if os.path.isabs(path) else os.path.join(self.root_dir, path)))
         stats += [stat(p) for p in (self.chunks_path, self.config_path, ru_stress.PRONUNCIATIONS_PATH)]
-        payload = json.dumps([_PROCESS_TAG, stats])
+        payload = json.dumps([_PROCESS_TAG, self._unsaved_checks_version, stats])
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def _store_clip(self, temp_path, uid, speaker):
