@@ -405,6 +405,28 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertEqual(sizes, [2, 4, 2])
         self.assertEqual(len(out), 2)
 
+    def test_short_attributions_the_reply_left_out_are_restored_as_narration(self):
+        # Real losses in example1.txt: the attribution after a speech was dropped, and a sentence
+        # of fewer than 4 words is only counted in the 95% total.
+        narration = ("ответил он и отвернулся к окну, за которым догорал город. Никто не сказал больше ни слова. "
+                     + "Ветер гнал по улицам пепел и обрывки знамён, а над крышами медленно поднимался дым. " * 4).strip()
+        source = "– Где Ясарик? – сразу спросил Вальдор.\n\n– Погиб. Кадай погиб, – " + narration
+        reply = [{"speaker": "ВАЛЬДОР", "text": "Где Ясарик?", "instruct": "Urgent."},
+                 {"speaker": "ЗЕФОН", "text": "Погиб. Кадай погиб,", "instruct": "Grim."},
+                 {"speaker": "NARRATOR", "text": narration, "instruct": "Somber narration."}]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries = generate_script.process_chunk(
+                FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", source, 1, 1)
+        self.assertEqual(entries[1], {"speaker": "NARRATOR", "text": "сразу спросил Вальдор.",
+                                      "instruct": "Somber narration."})
+        self.assertEqual([e["speaker"] for e in entries], ["ВАЛЬДОР", "NARRATOR", "ЗЕФОН", "NARRATOR"])
+        self.assertIn("Restored 1 short passage", out.getvalue())
+        # Words the reply changed inside an entry, or moved, are not added again.
+        moved = [dict(reply[0], text="Где Ясарик? сразу спросил Вальдор."), reply[1],
+                 dict(reply[2], text=reply[2]["text"].replace("догорал", "горел"))]
+        self.assertEqual(script_check.restore_missing_text(source, moved), (moved, []))
+
     def test_previous_source_text_is_in_the_prompt(self):
         prompts = []
 

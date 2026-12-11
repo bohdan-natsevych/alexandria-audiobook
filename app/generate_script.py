@@ -252,7 +252,7 @@ class ChunkRejected(Exception):
 # CLAUDE CODE: A chunk whose replies are all rejected is retried as two halves,
 # down to this many levels (at most 2**3 = 8 parts per chunk).
 MAX_SPLIT_DEPTH = 3
-SCRIPT_FORMAT_VERSION = "script-v4"
+SCRIPT_FORMAT_VERSION = "script-v5"
 # CLAUDE CODE: Source text before a chunk that the LLM sees as context, so a
 # dialogue that crosses the chunk boundary keeps its speakers.
 PREVIOUS_SOURCE_CHARS = 800
@@ -339,7 +339,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
     reply was cut off, unreadable, missing a field or not a word-for-word copy
     of the chunk.
     """
-    from script_check import attempt_messages, coverage_problems, entry_problems
+    from script_check import attempt_messages, coverage_problems, entry_problems, restore_missing_text
 
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
     usr_template = user_prompt_template or DEFAULT_USER_PROMPT
@@ -411,6 +411,10 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
             if not last_problems:
                 if attempt > 0:
                     print(f"  Succeeded on retry {attempt + 1}")
+                entries, restored = restore_missing_text(chunk, entries)
+                if restored:
+                    print(f"  Restored {len(restored)} short passage(s) the reply left out, as narration: "
+                          + "; ".join(repr(t[:60]) for t in restored))
                 return entries
             rejected_reply = text
 

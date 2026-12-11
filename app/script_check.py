@@ -210,6 +210,55 @@ def locate_passage(source_text, entries, min_share=0.8):
     return spans[hits[0]][0], spans[hits[-1]][1]
 
 
+# CLAUDE CODE: Dialogue dashes and quotation marks at the edges of restored text.
+_EDGE_MARKS = "–—-«»„“”\"' "
+# Punctuation that ends a restored run with its last word.
+_CLOSING_PUNCTUATION = ".,!?…:;»“”\"')>]+"
+NARRATOR_INSTRUCT = "Professional audiobook narration, neutral and even."
+
+
+def restore_missing_text(source_text, entries, narrator="NARRATOR"):
+    """(entries, restored texts): `entries` with a narrator entry added for each run of
+    source words that no entry has and that falls between two entries (or before the first
+    or after the last).
+
+    CLAUDE CODE: The LLM drops short attributions ("– Где Ясарик? – сразу спросил Вальдор."
+    lost "сразу спросил Вальдор"): a sentence of fewer than MIN_PART_WORDS words is only
+    counted in the totals of coverage_problems. Such a run is usually the author's words, so
+    it is given to the narrator, with the instruct of the nearest narrator entry. A run whose
+    words the reply has elsewhere (moved, not lost) is left alone.
+    """
+    src, spans = words(source_text), word_spans(source_text)
+    lists = [words(e.get("text", "")) for e in entries]
+    out = [w for ws in lists for w in ws]
+    owner = [k for k, ws in enumerate(lists) for _ in ws]
+    ops = difflib.SequenceMatcher(None, src, out, autojunk=False).get_opcodes()
+    added = " " + " | ".join(" ".join(out[j1:j2]) for op, _, _, j1, j2 in ops if op in ("insert", "replace")) + " "
+    narrators = [k for k, e in enumerate(entries) if e.get("speaker") == narrator]
+    before = {}
+    for op, i1, i2, j1, j2 in ops:
+        if op != "delete" or (0 < j1 < len(out) and owner[j1 - 1] == owner[j1]):
+            continue
+        if f" {' '.join(src[i1:i2])} " in added:
+            continue
+        end = spans[i2 - 1][1]
+        while end < len(source_text) and source_text[end] in _CLOSING_PUNCTUATION:
+            end += 1
+        text = " ".join(strip_markup(source_text[spans[i1][0]:end]).split()).strip(_EDGE_MARKS)
+        position = owner[j1] if j1 < len(out) else len(entries)
+        nearest = min(narrators, key=lambda k: (abs(k - position + 0.5), k), default=None)
+        instruct = entries[nearest].get("instruct") if nearest is not None else NARRATOR_INSTRUCT
+        before.setdefault(position, []).append({"speaker": narrator, "text": text, "instruct": instruct})
+    if not before:
+        return entries, []
+    result = []
+    for k in range(len(entries) + 1):
+        result += before.get(k, [])
+        if k < len(entries):
+            result.append(entries[k])
+    return result, [e["text"] for k in sorted(before) for e in before[k]]
+
+
 def carry_field(original_entries, new_entries, field):
     """Copy `field` from original entries to the new entries made from the same words.
 
