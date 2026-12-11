@@ -27,7 +27,7 @@ TEST_PREFIX = "_test_"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(APP_DIR)
 # CLAUDE CODE: Files the tests change that no API puts back: an upload makes the test
-# file the current book (state.json), and POST /api/config writes every field, including
+# file the current book (state.json), and POST /api/config writes every field it gets, including
 # copies of the prompt files that then override them. cleanup() restores them byte for
 # byte when the server works on this checkout's files (shared["server_is_local"]).
 RESTORED_FILES = [os.path.join(ROOT_DIR, "state.json"),
@@ -243,6 +243,27 @@ def test_save_pause_config_roundtrip():
         "generation": original.get("generation"),
     }
     post("/api/config", json=restore)
+
+
+def test_save_config_keeps_unsent_settings():
+    """CLAUDE CODE: The Setup page sends only the settings it shows; one it leaves
+    out (here tts.drama3_model) keeps its saved value instead of its default."""
+    r = get("/api/config")
+    assert_status(r, 200)
+    original = r.json()
+    base = {"llm": original["llm"], "prompts": original.get("prompts"), "generation": original.get("generation")}
+    tts = {k: v for k, v in original.get("tts", {}).items() if k != "drama3_model"}
+    tts.setdefault("mode", "external")
+    tts.setdefault("url", "http://127.0.0.1:7860")
+    tts.setdefault("device", "auto")
+    try:
+        assert_status(post("/api/config", json={**base, "tts": {**tts, "drama3_model": "_test_model"}}), 200)
+        assert_status(post("/api/config", json={**base, "tts": tts}), 200)
+        kept = get("/api/config").json().get("tts", {}).get("drama3_model")
+        if kept != "_test_model":
+            raise TestFailure(f"drama3_model not kept when left out of the save: {kept!r}")
+    finally:
+        post("/api/config", json={**base, "tts": {**tts, "drama3_model": original.get("tts", {}).get("drama3_model", "drama-3")}})
 
 
 def test_save_review_batch_size_roundtrip():
@@ -1477,6 +1498,7 @@ def run_all_tests():
     run_test("get_config", test_get_config)
     run_test("save_config_roundtrip", test_save_config_roundtrip)
     run_test("save_pause_config_roundtrip", test_save_pause_config_roundtrip)
+    run_test("save_config_keeps_unsent_settings", test_save_config_keeps_unsent_settings)
     run_test("save_review_batch_size_roundtrip", test_save_review_batch_size_roundtrip)
     run_test("save_tts_render_settings_roundtrip", test_save_tts_render_settings_roundtrip)
     run_test("pause_config_defaults", test_pause_config_defaults)

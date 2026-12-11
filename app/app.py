@@ -17,7 +17,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import atomic_copy, atomic_json_write, load_speaker_lines
+from utils import atomic_copy, atomic_json_write, keep_unsent, load_speaker_lines
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 
@@ -747,8 +747,18 @@ async def get_default_prompts():
 @app.post("/api/config")
 async def save_config(config: AppConfig):
     os.makedirs(os.path.dirname(CONFIG_PATH) or ".", exist_ok=True)
+    saved = config.model_dump()
+    # CLAUDE CODE: Settings the request leaves out keep their value in config.json (keep_unsent);
+    # an unreadable file has none to keep, and this save replaces it.
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+    except (OSError, ValueError):
+        existing = {}
+    if isinstance(existing, dict):
+        keep_unsent(saved, config.model_dump(exclude_unset=True), existing)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config.model_dump(), f, indent=2, ensure_ascii=False)
+        json.dump(saved, f, indent=2, ensure_ascii=False)
     # Reset engine so it picks up new TTS settings on next use
     project_manager.engine = None
     return {"status": "saved"}

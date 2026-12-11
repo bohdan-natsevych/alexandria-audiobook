@@ -760,6 +760,18 @@ class AtomicCopyTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), ["voice_config.json"])
 
 
+class ConfigSaveTests(unittest.TestCase):
+    def test_settings_the_page_does_not_send_keep_their_saved_value(self):
+        saved = {"tts": {"language": "Russian", "drama3_model": "drama-3", "check_threads": 0},
+                 "generation": None}
+        sent = {"tts": {"language": "Russian"}}
+        existing = {"tts": {"language": "English", "drama3_model": "my-model"},
+                    "generation": {"temperature": 0.3}}
+        self.assertEqual(utils.keep_unsent(saved, sent, existing),
+                         {"tts": {"language": "Russian", "drama3_model": "my-model", "check_threads": 0},
+                          "generation": {"temperature": 0.3}})
+
+
 class PersonaTests(unittest.TestCase):
     def test_guide_names_are_flagged_not_merged(self):
         guide = {"KENNETH": {"label": "KENNETH", "also_called": ["lieutenant"]},
