@@ -122,6 +122,10 @@ _NUMBER = re.compile(r"(\d+)(?:-?([^\W\d_]+))?")
 _ORDINAL_SUFFIXES = {"en": {"st", "nd", "rd", "th"}, "fr": {"e", "er", "re", "\u00e8re", "eme", "\u00e8me"},
                      "es": {"\u00ba", "\u00aa"}, "it": {"\u00ba", "\u00aa"}, "pt": {"\u00ba", "\u00aa"}}
 _RU_CARDINAL_SUFFIXES = {"\u0445", "\u0443\u0445", "\u0435\u0445", "\u0451\u0445", "\u0442\u0438", "\u043c\u0438", "\u043c\u044f"}
+# Russian number endings have at most 3 letters ("-\u043e\u0433\u043e", "-\u044b\u043c\u0438"); more letters glued to a
+# number are a word of their own. Such a number is usually read as an ordinal: a
+# heading that lost its line break ("\u0413\u043b\u0430\u0432\u0430 23\u0420\u0410\u0421\u0421\u0412\u0415\u0422", read "\u0434\u0432\u0430\u0434\u0446\u0430\u0442\u044c \u0442\u0440\u0435\u0442\u044c\u044f"), a year that lost its space.
+_RU_MAX_SUFFIX_LETTERS = 3
 
 
 def spell_numbers(text, language):
@@ -137,6 +141,8 @@ def spell_numbers(text, language):
 
     def spell(match):
         number, suffix = int(match.group(1)), (match.group(2) or "").lower()
+        if lang == "ru" and len(suffix) > _RU_MAX_SUFFIX_LETTERS:
+            return f" {num2words(number, lang=lang, to='ordinal')} {match.group(2)} "
         if lang == "ru":
             ordinal = bool(suffix) and suffix not in _RU_CARDINAL_SUFFIXES
         else:

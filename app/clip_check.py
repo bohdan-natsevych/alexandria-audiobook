@@ -48,6 +48,12 @@ JUNK_WORD_LETTERS = 3
 # hyphenated name heard as one word stay below DROPPED_RUN_LETTERS or match.
 DROPPED_RUN_WORDS = 2
 DROPPED_RUN_LETTERS = 8
+# Heard words that say the letters of a stretch of the line with other word
+# boundaries count as the line's words: a word glued in the book ("всякойпоследовательности"),
+# "не правда" heard as "неправда", an invented name heard as several words. At most
+# RESPLIT_LETTERS letters on either side may differ, fewer than a junk word
+# (JUNK_WORD_LETTERS) or a dropped phrase (DROPPED_RUN_LETTERS) has.
+RESPLIT_LETTERS = 2
 
 
 def _words(text, language=None):
@@ -85,6 +91,22 @@ def ending_heard(expected, heard, language=None):
         for start in range(max(1, len(recent) - size + 1)):
             best = max(best, _ratio(target, " ".join(recent[start:start + size])))
     return best >= TAIL_MATCH
+
+
+def _resplit(exp, got):
+    """`got` with every stretch that differs from its stretch of `exp` only in word
+    boundaries (RESPLIT_LETTERS) replaced by the line's words."""
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+        if op == "replace":
+            line, heard = "".join(exp[i1:i2]), "".join(got[j1:j2])
+            same = sum(block.size for block in
+                       difflib.SequenceMatcher(None, line, heard, autojunk=False).get_matching_blocks())
+            if len(line) - same <= RESPLIT_LETTERS and len(heard) - same <= RESPLIT_LETTERS:
+                out += exp[i1:i2]
+                continue
+        out += got[j1:j2]
+    return out
 
 
 def _coverage(exp, got):
@@ -148,6 +170,7 @@ def whole_line_problem(expected, heard, seconds, language=None):
         return ""
     if not ending_heard(expected, heard, language):
         return "ends early"
+    got = _resplit(exp, got)
     if _coverage(exp, got) < WHOLE_MIN_COVERAGE or _dropped_runs(exp, got):
         return "misses words"
     factor, extra = MAX_EXTRA_WORDS

@@ -1615,6 +1615,8 @@ class ClipCheckTests(unittest.TestCase):
             "В этом году луна будет светить в 426-й раз.", "В этом году Луна будет светить", "russian"))
         self.assertGreater(ref_check.text_match("Мне 30 лет.", "Мне тридцать лет.", "russian"), 0.95)
         self.assertEqual(ref_check.spell_numbers("в 426-й раз", None), "в 426-й раз")   # Auto: unchanged
+        # Letters glued to a number beyond an ending are a word; such a number is read as an ordinal.
+        self.assertEqual(ref_check._normalize("Глава 23РАССВЕТ", "russian"), "глава двадцать третий рассвет")
 
     def test_text_match_scores_a_long_reference_text_by_its_differences(self):
         # A child's lisp spelled out in the book; Whisper writes the words it hears in normal spelling.
@@ -1698,6 +1700,28 @@ class ClipCheckTests(unittest.TestCase):
             'Берения–кас–Онелль преждевременно рожает. Должна быть двойня, трудные роды. Когда умерла старая Вельда, я стала акушеркой в этом городе, от племянницы чародея другого и не ждали.',
             'Берения Касанель преждевременно рожает. Должна быть двойня. Трудные роды. Когда умерла старая Вельда, я стала акушеркой в этом городе. От племянницы-чародея другого и не ждали.',
             14.0, "russian"), "")
+
+    def test_other_word_boundaries_pass_but_junk_spoken_into_them_fails(self):
+        # Real complete renders of example1.txt that failed before: a word glued in the book,
+        # "не правда" heard as one word, an invented name heard as two, a heading that lost its line break.
+        problem = clip_check.whole_line_problem
+        self.assertEqual(problem("Он наполовинуподнял руку с оружием, прежде чем Диоклетиан встал перед ним:",
+                                 "Он наполовину поднял руку с оружием, прежде чем Диоклетиан встал перед ним.",
+                                 6.0, "russian"), "")
+        self.assertEqual(problem("Не правда. Ты плакал ночью, когда умерла твоя мать. Ты просто не помнишь.",
+                                 "Неправда. Ты плакал ночью, когда умерла твоя мать. Ты просто не помнишь.",
+                                 6.0, "russian"), "")
+        self.assertEqual(problem("Чжаньмадао покачал головой:", "Джань Мадао покачал головой.", 3.0, "russian"), "")
+        self.assertEqual(problem(
+            "Глава 23РАССВЕТ. ПРИЧИНА ПРОСВЕЩЕНИЯ. КОГДА ОСТАНУТСЯ ТОЛЬКО ПЕПЕЛ И ПЫЛЬ",
+            "Глава двадцать третья. Рассвет. Причина просвещения. Когда останутся только пепел и пыль.",
+            8.0, "russian"), "")
+        self.assertEqual(problem("Чжаньмадао покачал головой и отвернулся к окну.",
+                                 "Кхем Джань Мадао покачал головой и отвернулся к окну.", 4.0, "russian"),
+                         "extra words")
+        self.assertEqual(problem("Он наполовинуподнял руку с оружием, прежде чем Диоклетиан встал перед ним:",
+                                 "Он наполовину ааам поднял руку с оружием, прежде чем Диоклетиан встал перед ним.",
+                                 6.0, "russian"), "extra words")
 
     def test_whole_check_hears_the_whole_clip(self):
         out = tempfile.mkdtemp()
