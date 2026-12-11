@@ -16,6 +16,7 @@ import soundfile as sf
 
 from tts import TTSEngine, sanitize_filename
 from utils import atomic_json_write as _atomic_json_write, load_speaker_lines
+from script_check import words as _text_words
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
 
 PERSONA_PROGRESS_FILE = "persona_progress.json"
@@ -801,17 +802,20 @@ def _build_batch_discovery_prompt(batch_start, batch, allowed_speakers, guide=No
         "    \"personality\": [\"personality traits supported by this batch\"],\n"
         "    \"voice_clues\": [\"age, gender, accent, timbre, pace, tone, delivery clues\"],\n"
         "    \"relationships\": [\"relationships to other characters if explicit\"],\n"
-        "    \"evidence\": [{\"entry_index\": 0, \"quote\": \"short quote\"}],\n"
-        "    \"sample_lines\": [\"good spoken sample lines for this character\"]\n"
+        "    \"evidence\": [12, 15],\n"
+        "    \"sample_lines\": [12, 15]\n"
         "  }\n"
-        "}\n\n"
+        "}\n"
+        "evidence: the numbers in [brackets] of the entries that support these facts.\n"
+        "sample_lines: the numbers of entries spoken by this character that show their usual voice.\n"
+        "Give numbers only, never quoted text: the text is copied from the script.\n\n"
         f"Allowed speaker labels:\n{allowed}\n\n"
         f"{guide_text}"
         f"Script batch:\n{batch_text}"
     )
 
 
-def _fallback_batch_characters(batch):
+def _fallback_batch_characters(batch_start, batch):
     by_speaker = {}
     for offset, entry in enumerate(batch):
         speaker = _entry_speaker(entry)
@@ -829,10 +833,44 @@ def _fallback_batch_characters(batch):
             "sample_lines": [],
         })
         if text and len(data["sample_lines"]) < 3:
-            data["sample_lines"].append(text)
+            data["sample_lines"].append(batch_start + offset)
         if text and len(data["evidence"]) < 3:
-            data["evidence"].append({"entry_index": offset, "quote": text[:240]})
+            data["evidence"].append(batch_start + offset)
     return list(by_speaker.values())
+
+
+# CLAUDE CODE: Longest evidence quote kept in a character reference file.
+EVIDENCE_QUOTE_MAX_CHARS = 240
+
+
+def _copy_batch_entries(character, speaker, batch_start, batch, allowed_speakers):
+    """Replace the entry numbers in a discovery reply's evidence and sample_lines with
+    the text of those entries, so a reference file holds only the book's own words.
+    Numbers outside the batch are dropped, and so are sample lines another speaker says.
+    A quote instead of a number stands for the first entry that has its words."""
+    texts = [" " + " ".join(_text_words(_entry_text(entry))) + " " for entry in batch]
+
+    def quoted_entry(quote):
+        needle = " " + " ".join(_text_words(quote)) + " "
+        return next((batch_start + k for k, text in enumerate(texts) if needle.strip() and needle in text), None)
+
+    def entries(values):
+        found = []
+        for value in values if isinstance(values, list) else [values]:
+            if isinstance(value, dict):
+                value = value.get("entry_index", value.get("quote"))
+            if isinstance(value, str):
+                value = int(value) if value.strip().isdigit() else quoted_entry(value)
+            if (isinstance(value, int) and not isinstance(value, bool)
+                    and batch_start <= value < batch_start + len(batch) and value not in found
+                    and _entry_text(batch[value - batch_start])):
+                found.append(value)
+        return [(number, batch[number - batch_start]) for number in found]
+
+    character["evidence"] = [{"entry_index": number, "quote": _entry_text(entry)[:EVIDENCE_QUOTE_MAX_CHARS]}
+                             for number, entry in entries(character.get("evidence"))]
+    character["sample_lines"] = [_entry_text(entry) for _, entry in entries(character.get("sample_lines"))
+                                 if _resolve_to_canonical(_entry_speaker(entry), allowed_speakers) == speaker]
 
 
 def _compile_character_prompt(character_ref, prompt_template=None, guide_facts=None, ref_passages=""):
@@ -1205,12 +1243,12 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
             if not characters:
                 print(f"Warning: discovery batch {batch_number} returned no parseable characters; using speaker fallback.")
                 print(f"  LLM response (first 500 chars): {raw_content[:500]}")
-                characters = _fallback_batch_characters(batch)
+                characters = _fallback_batch_characters(batch_start, batch)
         except LLMUnavailableError:
             raise
         except Exception as e:
             print(f"Warning: discovery batch {batch_number} failed: {e}; using speaker fallback.")
-            characters = _fallback_batch_characters(batch)
+            characters = _fallback_batch_characters(batch_start, batch)
 
         for character in characters:
             if not isinstance(character, dict):
@@ -1225,6 +1263,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
                 continue
             
             character["name"] = canonical_speaker
+            _copy_batch_entries(character, canonical_speaker, batch_start, batch, selected_speakers)
             _append_character_ref(ref_dir, canonical_speaker, batch_number, character)
 
         progress["discovery_batches_done"] = batch_number

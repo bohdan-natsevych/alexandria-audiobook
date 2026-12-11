@@ -999,6 +999,39 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(save.call_args.args[4], "A calm man.")
         self.assertEqual(progress["speakers_done"], ["A"])
 
+    def test_discovery_quotes_are_copied_from_the_numbered_entries(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        reply = ('{"A": {"features": ["tall"], "evidence": [41, {"entry_index": 42}, "41", 7, "a made-up quote"],'
+                 ' "sample_lines": [42, "Come in", "Words A never said."]}}')
+        prompts = []
+
+        def create(**kwargs):
+            prompts.append(kwargs["messages"][-1]["content"])
+            content = reply if len(prompts) == 2 else '{"NARRATOR": {"features": ["calm"]}}'
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content=content))])
+
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        script = [{"speaker": "NARRATOR", "text": f"Line {i}."} for i in range(40)] + [
+            {"speaker": "NARRATOR", "text": "Filler."},
+            {"speaker": "A", "text": "Hello there."},
+            {"speaker": "NARRATOR", "text": "He said quietly."},
+            {"speaker": "A", "text": "Come in."}]
+        progress = {"discovery_batches_done": 0, "speakers_done": []}
+        with contextlib.redirect_stdout(io.StringIO()):
+            generate_personas.run_advanced_persona_generation(
+                script, ["A", "NARRATOR"], {}, {}, client, "m", None, root,
+                types.SimpleNamespace(batch_size=40), progress, lambda: None, 100, stop_after="discovery")
+        self.assertIn("[41] A: Hello there.", prompts[1])
+        ref = generate_personas._load_character_ref(os.path.join(root, "persona_refs"), "A")
+        # Numbers outside the second batch (7) and quotes the batch does not have are dropped; a quote
+        # the batch has stands for its entry. Entry 42 is evidence but no sample line: the narrator says it.
+        self.assertEqual(ref["sample_lines"], ["Come in."])
+        self.assertEqual(ref["observations"][0]["evidence"], [
+            {"entry_index": 41, "quote": "Hello there."}, {"entry_index": 42, "quote": "He said quietly."}])
+        self.assertEqual(ref["features"], ["tall"])
+
     def test_guide_facts_reach_the_compile_prompt(self):
         prompt = generate_personas._compile_character_prompt(
             {"name": "ANNA", "sample_lines": ["Hello there."]}, None, {"gender": "female", "about": "innkeeper"})
