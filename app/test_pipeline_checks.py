@@ -1178,6 +1178,18 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(generate_personas.chosen_ref_text({"ref_text": candidates[1]}, candidates, lines),
                          candidates[1])
 
+    def test_reference_passages_with_codes_or_digits_are_offered_last(self):
+        fill = "ж" * (generate_personas.REF_TEXT_MIN_CHARS - 5)
+        lines = [f"Код KRRJ-1211 {fill}", f"Первый {fill}", f"Глава 23 {fill}", f"Второй {fill}"]
+        candidates, _ = generate_personas.ref_candidates(lines, [], "A")
+        self.assertEqual([c.split()[0] for c in candidates], ["Первый", "Второй", "Код", "Глава"])
+        # Latin letters alone are a Latin book's text, not a code.
+        self.assertFalse(generate_personas._hard_to_hear("The name of the maker, no doubt."))
+        self.assertTrue(generate_personas._hard_to_hear("Пакс империалис, pax imperialis."))
+        # Only as many as the limit, the easy ones kept.
+        candidates, _ = generate_personas.ref_candidates(lines, [], "A", limit=3)
+        self.assertEqual([c.split()[0] for c in candidates], ["Первый", "Второй", "Код"])
+
     def test_a_speaker_of_few_words_gets_narration_passages_from_their_scenes(self):
         narration = ["Юный голос, услышав который она закрыла глаза. " * 3, "Тени танцевали во мгле. " * 6]
         script = ([{"speaker": "NARRATOR", "text": "Она не могла разжать их."},

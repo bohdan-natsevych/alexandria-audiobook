@@ -332,8 +332,24 @@ def _passages(texts):
     return found
 
 
+# CLAUDE CODE: Whisper mishears digits and codes («KRRJ-1211 (F)», «AL-141-0-CVI-55») and Latin
+# words in a non-Latin book, so a reference holding them scores low in the take check
+# (ref_check.text_match) although the take is fine. Such passages are offered last.
+_DIGIT = re.compile(r"[0-9]")
+_LATIN = re.compile(r"[A-Za-z]")
+_NON_LATIN_LETTER = re.compile(r"[^\W\d_A-Za-z]")
+
+
+def _hard_to_hear(passage):
+    """True when `passage` holds digits, or Latin letters next to letters of another alphabet."""
+    return bool(_DIGIT.search(passage)
+                or (_LATIN.search(passage) and _NON_LATIN_LETTER.search(passage)))
+
+
 def _spread(items, limit):
     """At most `limit` of `items`, evenly spaced, first and last included."""
+    if limit <= 0:
+        return []
     if len(items) <= limit:
         return list(items)
     if limit == 1:
@@ -347,11 +363,13 @@ def ref_candidates(lines, script, speaker, limit=REF_CANDIDATES_MAX):
     The speaker's own lines (_passages), spread over the book; when they are too
     short for any, passages of the runs of narration that start or end within
     REF_NARRATION_REACH entries of the speaker's lines, nearest first (a reference
-    of a speaker's few words gives a clip of a second or two). Python copies the
-    chosen passage, so the reference is the book's own text."""
+    of a speaker's few words gives a clip of a second or two). Passages that are
+    _hard_to_hear come after the others. Python copies the chosen passage, so the
+    reference is the book's own text."""
     own = _passages(lines)
     if own:
-        return _spread(own, limit), False
+        easy = _spread([p for p in own if not _hard_to_hear(p)], limit)
+        return easy + _spread([p for p in own if _hard_to_hear(p)], limit - len(easy)), False
 
     def narration(j):
         return _entry_speaker(script[j]).upper() in _NARRATOR_LABELS
@@ -375,6 +393,7 @@ def ref_candidates(lines, script, speaker, limit=REF_CANDIDATES_MAX):
     for _, _, passage in sorted(found):
         if passage not in passages:
             passages.append(passage)
+    passages.sort(key=_hard_to_hear)
     return passages[:limit], True
 
 
