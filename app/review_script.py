@@ -4,6 +4,8 @@ import json
 import re
 import argparse
 import hashlib
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import openai
 from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
@@ -24,6 +26,14 @@ GUIDE_PATH = os.path.join(os.path.dirname(__file__), "..", "character_guide.json
 # sees, so the turns of a dialogue that started earlier can be followed.
 PRECEDING_SOURCE_CHARS = 600
 _FAILED_MARK = "_review_failed"
+# CLAUDE CODE: Batches reviewed in parallel (review_parallel) print and log whole messages
+# under this lock, so their lines do not mix.
+_OUTPUT_LOCK = threading.Lock()
+
+
+def _say(text):
+    with _OUTPUT_LOCK:
+        print(text, flush=True)
 
 
 class LLMUnavailableError(Exception):
@@ -151,7 +161,7 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                 }
             )
         except openai.APIError as e:
-            print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
+            _say(f"  Batch {batch_num}: error calling LLM API (attempt {attempt + 1}): {e}")
             # CLAUDE CODE: The rejected reply may have made the prompt too long for
             # the server's context; the next attempt sends the plain prompt.
             rejected_reply = None
@@ -168,19 +178,14 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
         log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "review_responses.log")
-        with open(log_path, "a", encoding="utf-8") as lf:
-            lf.write(f"\n{'=' * 80}\n")
-            lf.write(f"BATCH {batch_num}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
-            if usage:
-                lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
-            lf.write(f"{'-' * 80}\n")
-            lf.write(text)
-            lf.write(f"\n{'=' * 80}\n")
-
-        print(f"  finish_reason={finish_reason}", end="")
-        if usage:
-            print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
-        print()
+        tokens = (f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} "
+                  f"completion={getattr(usage, 'completion_tokens', '?')}") if usage else ""
+        with _OUTPUT_LOCK, open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"\n{'=' * 80}\n"
+                     f"BATCH {batch_num}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n"
+                     + (f"{tokens.lstrip(' |')}\n" if usage else "")
+                     + f"{'-' * 80}\n{text}\n{'=' * 80}\n")
+        _say(f"  Batch {batch_num}: finish_reason={finish_reason}{tokens}")
 
         # CLAUDE CODE: A cut-off reply is not sent back: the retry starts over.
         if finish_reason == "length":
@@ -191,15 +196,13 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
             problems = review_problems(batch_entries, entries)
             if not problems:
                 if attempt > 0:
-                    print(f"  Succeeded on retry {attempt + 1}")
+                    _say(f"  Batch {batch_num}: succeeded on retry {attempt + 1}")
                 return entries
             rejected_reply = text
 
-        print(f"  Reply for batch {batch_num} rejected (attempt {attempt + 1} of {max_retries + 1}):")
-        for problem in problems[:5]:
-            print(f"    - {problem}")
-        if attempt < max_retries:
-            print("  Retrying...")
+        _say("\n".join([f"  Reply for batch {batch_num} rejected (attempt {attempt + 1} of {max_retries + 1}):"]
+                        + [f"    - {problem}" for problem in problems[:5]]
+                        + (["  Retrying..."] if attempt < max_retries else [])))
     return None
 
 
@@ -472,6 +475,9 @@ def main():
         "banned_tokens": generation_config.get("banned_tokens", []),
     }
     merge_narrators_enabled = generation_config.get("merge_narrators", False)
+    # CLAUDE CODE: How many batches go to the LLM at once (llama-server needs as many slots, -np).
+    # Not part of the fingerprint: the batches and their prompts are the same either way.
+    parallel = max(1, int(generation_config.get("review_parallel", 1) or 1))
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
@@ -503,6 +509,12 @@ def main():
     total_batches = len(batches)
     if window:
         print(f"Contextual review mode enabled: batching ~{batch_size} entries per LLM call with +/-{window} neighbors")
+    if parallel > 1 and not window:
+        # Without the window each batch's prompt holds the previous batch's reviewed tail.
+        print("review_parallel needs the contextual review (a context window); reviewing one batch at a time.")
+        parallel = 1
+    elif parallel > 1:
+        print(f"Reviewing up to {parallel} batches at a time")
     print(f"Split into {total_batches} batches of up to {batch_size} entries")
 
     source_chunks, guide = _load_review_sources()
@@ -533,12 +545,10 @@ def main():
     def save_progress():
         atomic_json_write({"fingerprint": fingerprint, "results": results}, REVIEW_PROGRESS_PATH)
 
-    for batch_index, (start, end) in enumerate(batches, 1):
-        if batch_index <= len(results):
-            continue
-        save_progress()
+    def review_one(batch_index):
+        start, end = batches[batch_index - 1]
         batch = entries[start:end]
-        print(f"\nReviewing batch {batch_index}/{total_batches} (entries {start + 1}-{end})...")
+        _say(f"\nReviewing batch {batch_index}/{total_batches} (entries {start + 1}-{end})...")
 
         if window:
             before = [e for e in entries[max(0, start - window):start] if not is_structure(e)]
@@ -556,7 +566,8 @@ def main():
                 contextual_lines.extend(json.dumps(_llm_view(e), ensure_ascii=False) for e in after)
             previous_tail, source_context = None, "\n".join(contextual_lines)
         else:
-            # The previous batch's reviewed entries when it directly precedes this one.
+            # The previous batch's reviewed entries when it directly precedes this one
+            # (batches then run one at a time, so its result is in).
             if batch_index > 1 and batches[batch_index - 2][1] == start and results[-1]:
                 previous_tail = results[-1][-2:]
             else:
@@ -568,37 +579,53 @@ def main():
             if extra:
                 source_context = f"{source_context}\n\n{extra}" if source_context else extra
 
-        try:
-            corrected = review_batch(
-                client, model_name, batch, batch_index, total_batches,
-                previous_tail=previous_tail,
-                source_context=source_context,
-                system_prompt=review_sys,
-                user_prompt_template=review_usr,
-                max_tokens=sampling["max_tokens"],
-                temperature=sampling["temperature"],
-                top_p=sampling["top_p"],
-                top_k=sampling["top_k"],
-                min_p=sampling["min_p"],
-                presence_penalty=sampling["presence_penalty"],
-                banned_tokens=sampling["banned_tokens"],
-            )
-        except LLMUnavailableError as e:
-            _stop_for_unavailable_llm(batch_index, total_batches, e)
-
+        corrected = review_batch(
+            client, model_name, batch, batch_index, total_batches,
+            previous_tail=previous_tail,
+            source_context=source_context,
+            system_prompt=review_sys,
+            user_prompt_template=review_usr,
+            max_tokens=sampling["max_tokens"],
+            temperature=sampling["temperature"],
+            top_p=sampling["top_p"],
+            top_k=sampling["top_k"],
+            min_p=sampling["min_p"],
+            presence_penalty=sampling["presence_penalty"],
+            banned_tokens=sampling["banned_tokens"],
+        )
         if corrected is None:
-            print(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
+            _say(f"  FAILED: batch {batch_index} (entries {start + 1}-{end}) is kept unreviewed")
         else:
             carry_field(batch, corrected, "src")
             stats = diff_entries(batch, corrected)
             changes = stats["text_changed"] + stats["speaker_changed"] + stats["instruct_changed"]
             entry_diff = len(corrected) - len(batch)
             if changes or entry_diff:
-                print(f"  Changes: {stats['text_changed']} text, {stats['speaker_changed']} speaker, "
-                      f"{stats['instruct_changed']} instruct, {entry_diff:+d} entries")
+                _say(f"  Batch {batch_index}: {stats['text_changed']} text, {stats['speaker_changed']} speaker, "
+                     f"{stats['instruct_changed']} instruct changes, {entry_diff:+d} entries")
             else:
-                print("  No changes")
-        results.append(corrected)
+                _say(f"  Batch {batch_index}: no changes")
+        return corrected
+
+    # The checkpoint holds the reviewed batches in order: a batch finished ahead of an
+    # earlier one waits in `finished` until the earlier one is in.
+    save_progress()
+    with ThreadPoolExecutor(max_workers=parallel) as pool:
+        running, finished, next_index = {}, {}, len(results) + 1
+        while len(results) < total_batches:
+            while next_index <= total_batches and len(running) < parallel:
+                running[pool.submit(review_one, next_index)] = next_index
+                next_index += 1
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                batch_index = running.pop(future)
+                try:
+                    finished[batch_index] = future.result()
+                except LLMUnavailableError as e:
+                    _stop_for_unavailable_llm(batch_index, total_batches, e)
+            while len(results) + 1 in finished:
+                results.append(finished.pop(len(results) + 1))
+                save_progress()
 
     # Splice reviewed batches into the script; a failed batch keeps its
     # original entries, marked so its range can be recorded for a retry.

@@ -9,8 +9,10 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -627,6 +629,51 @@ class ReviewTests(unittest.TestCase):
     def test_batches_stop_at_structure_records(self):
         entries = _entries("a", "b", "c") + [structure_entry(SCENE_BREAK)] + _entries("d")
         self.assertEqual(review_script.plan_review_batches(entries, 2), [(0, 2), (2, 3), (4, 5)])
+
+    def test_parallel_batches_are_spliced_in_order(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, "app"))
+        script_path = os.path.join(root, "annotated_script.json")
+        with open(script_path, "w", encoding="utf-8") as f:
+            json.dump([{"speaker": "NARRATOR", "text": f"Строка номер {i}.", "instruct": "n"} for i in range(6)], f)
+        config_path = os.path.join(root, "app", "config.json")
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump({"generation": {"review_batch_size": 2, "review_parallel": 2}}, f)
+        second_replied, lock, in_flight = threading.Event(), threading.Lock(), [0, 0]
+
+        def create(**kwargs):
+            batch = int(re.search(r"Batch (\d+) of", kwargs["messages"][1]["content"]).group(1))
+            with lock:
+                in_flight[0] += 1
+                in_flight[1] = max(in_flight)
+            if batch == 1:
+                second_replied.wait(5)  # batch 1 answers after batch 2
+            with lock:
+                in_flight[0] -= 1
+            if batch == 2:
+                second_replied.set()
+            reply = [{"speaker": f"S{batch}", "text": f"Строка номер {i}.", "instruct": "n"}
+                     for i in (2 * batch - 2, 2 * batch - 1)]
+            return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(
+                finish_reason="stop", message=types.SimpleNamespace(content=json.dumps(reply)))])
+
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        paths = {name: os.path.join(root, os.path.basename(getattr(review_script, name)))
+                 for name in ("REVIEW_PROGRESS_PATH", "REVIEW_FAILED_PATH", "SCRIPT_SOURCES_PATH", "GUIDE_PATH")}
+        with contextlib.ExitStack() as stack:
+            for name, value in paths.items():
+                stack.enter_context(mock.patch.object(review_script, name, value))
+            stack.enter_context(mock.patch.object(review_script, "__file__", os.path.join(root, "app", "x.py")))
+            stack.enter_context(mock.patch.object(review_script, "OpenAI", return_value=client))
+            stack.enter_context(mock.patch.dict(os.environ, {"ALEXANDRIA_CONFIG_PATH": config_path}))
+            stack.enter_context(mock.patch.object(sys, "argv", ["review_script.py", "--context-window", "1"]))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            review_script.main()
+        with open(script_path, encoding="utf-8") as f:
+            self.assertEqual([e["speaker"] for e in json.load(f)], ["S1", "S1", "S2", "S2", "S3", "S3"])
+        self.assertEqual(in_flight[1], 2)
+        self.assertFalse(os.path.exists(paths["REVIEW_PROGRESS_PATH"]))
 
     def test_review_evidence_has_passage_preceding_text_and_cast(self):
         sources = ["Old chunk text.", "Earlier words here. – Привал! – "

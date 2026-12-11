@@ -310,6 +310,8 @@ class GenerationConfig(BaseModel):
     banned_tokens: List[str] = []
     merge_narrators: bool = False
     review_batch_size: int = Field(default=25, ge=1, le=200)  # script entries per review LLM call
+    # CLAUDE CODE: review batches sent to the LLM at once (contextual review only); llama-server needs as many slots (-np)
+    review_parallel: int = Field(default=1, ge=1, le=8)
 
 class PromptConfig(BaseModel):
     system_prompt: Optional[str] = None
