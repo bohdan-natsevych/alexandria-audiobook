@@ -1801,6 +1801,24 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("3 of 3 lines", message)
 
+    def test_undone_edit_gives_the_line_its_clip_status_back(self):
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        self.pm.update_chunk(0, {"text": "Changed."})
+        self.assertEqual(self.pm.load_chunks()[0]["status"], "pending")
+        self.pm.update_chunk(0, {"text": "One.", "instruct": "calm", "speaker": "NARRATOR"})
+        self.assertEqual(self.pm.load_chunks()[0]["status"], "done")
+        # A failed, unaccepted clip check belongs to the clip and comes back with it.
+        uid = self.pm.load_chunks()[1]["uid"]
+        self.pm._update_chunks_by_uid({uid: {"status": "error", "check": {"ok": False, "reason": "ends early"}}})
+        self.pm.update_chunk(1, {"instruct": "calm"})
+        self.assertEqual(self.pm.load_chunks()[1]["status"], "pending")
+        self.pm.update_chunk(1, {"instruct": "tense"})
+        self.assertEqual(self.pm.load_chunks()[1]["status"], "error")
+        # Saving unchanged fields (the Editor saves a row before rendering it) keeps the status.
+        self.pm.update_chunk(2, {"text": "Three!", "instruct": "", "speaker": "A"})
+        self.assertEqual(self.pm.load_chunks()[2]["status"], "done")
+
     def test_speaker_checks_skip_lines_marked_fine_until_speaker_or_text_changes(self):
         book = os.path.join(self.root, "book.txt")
         with open(book, "w", encoding="utf-8") as f:

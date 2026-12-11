@@ -12,8 +12,11 @@ import io
 import json
 import os
 import sys
+import tempfile
 import time
 import requests
+
+from utils import atomic_json_write
 
 # ── Global state ─────────────────────────────────────────────
 
@@ -21,9 +24,19 @@ BASE_URL = ""
 FULL_MODE = False
 TEST_PREFIX = "_test_"
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(APP_DIR)
+# CLAUDE CODE: Files the tests change that no API puts back: an upload makes the test
+# file the current book (state.json), and POST /api/config writes every field, including
+# copies of the prompt files that then override them. cleanup() restores them byte for
+# byte when the server works on this checkout's files (shared["server_is_local"]).
+RESTORED_FILES = [os.path.join(ROOT_DIR, "state.json"),
+                  os.environ.get("ALEXANDRIA_CONFIG_PATH") or os.path.join(APP_DIR, "config.json")]
+
 results = {"passed": 0, "failed": 0, "skipped": 0}
 failures = []
 shared = {}  # state shared between dependent tests
+snapshots = {}  # path -> bytes before the tests (None: the file did not exist)
 
 
 # ── Helpers ──────────────────────────────────────────────────
@@ -438,6 +451,11 @@ def test_upload_file():
     assert_key(data, "path")
     if data["filename"] != f"{TEST_PREFIX}upload.txt":
         raise TestFailure(f"Unexpected filename: {data['filename']}")
+    # The server saves uploads in its app/uploads: a saved file inside this checkout
+    # means the server works on this checkout's files.
+    path = os.path.normcase(os.path.abspath(data["path"]))
+    shared["server_is_local"] = (path.startswith(os.path.normcase(ROOT_DIR) + os.sep)
+                                 and os.path.exists(data["path"]))
 
 
 def test_upload_txt_drops_markup():
@@ -596,6 +614,7 @@ def test_get_chunks():
             "speaker": data[0].get("speaker", ""),
         }
         shared["chunk0_speaker_ok"] = bool(data[0].get("speaker_ok"))
+        shared["chunk0_status"] = data[0].get("status")
 
 
 def test_update_chunk():
@@ -613,10 +632,13 @@ def test_update_chunk():
 
     # Restore original
     orig = shared.get("chunk0_original", {})
-    post("/api/chunks/0", json=orig)
+    restored = post("/api/chunks/0", json=orig).json()
     # CLAUDE CODE: Changing the text cleared the line's "speaker is fine" mark.
     if shared.get("chunk0_speaker_ok"):
         post("/api/chunks/0/speaker_ok", json={"ok": True})
+    # Undoing the edit gives the line its clip back.
+    if shared.get("chunk0_status") == "done" and restored.get("status") != "done":
+        raise TestFailure(f"Line 0 is {restored.get('status')!r} after its edit was undone, was 'done'")
 
 
 def test_update_chunk_pause_after():
@@ -1594,10 +1616,64 @@ def cleanup():
     except Exception:
         pass
 
+    if shared.get("server_is_local"):
+        items += restore_local_files()
+    else:
+        print(f"  The server's files are not this checkout's (or the upload test did not run): "
+              f"state.json, config.json, the {TEST_PREFIX}voice voice and {TEST_PREFIX}* uploads are left as they are")
+
     if items:
         print(f"  Cleaned: {', '.join(items)}")
     else:
         print(f"  Nothing to clean")
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def snapshot_files():
+    for path in RESTORED_FILES:
+        snapshots[path] = _read_bytes(path)
+
+
+def restore_local_files():
+    """Put back the files in RESTORED_FILES and remove the test voices and uploads
+    (no API deletes a voice or an upload). Returns what was cleaned."""
+    items = []
+    for path, content in snapshots.items():
+        if _read_bytes(path) == content:
+            continue
+        if content is None:
+            os.remove(path)
+        else:
+            fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=os.path.dirname(path))
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            os.replace(tmp_path, path)
+        items.append(os.path.basename(path))
+
+    voice_path = os.path.join(ROOT_DIR, "voice_config.json")
+    try:
+        with open(voice_path, encoding="utf-8") as f:
+            voices = json.load(f)
+    except (OSError, ValueError):
+        voices = {}
+    test_voices = [name for name in voices if name.startswith(TEST_PREFIX)]
+    if test_voices:
+        atomic_json_write({k: v for k, v in voices.items() if k not in test_voices}, voice_path)
+        items += [f"voice {name}" for name in test_voices]
+
+    uploads = os.path.join(APP_DIR, "uploads")
+    for name in sorted(os.listdir(uploads)) if os.path.isdir(uploads) else []:
+        if name.startswith(TEST_PREFIX):
+            os.remove(os.path.join(uploads, name))
+            items.append(f"upload {name}")
+    return items
 
 
 # ── Main ─────────────────────────────────────────────────────
@@ -1619,6 +1695,7 @@ def main():
     print(f"Server: {BASE_URL}")
     print(f"Mode:   {'FULL (includes TTS/LLM tests)' if FULL_MODE else 'QUICK (no TTS/LLM)'}")
 
+    snapshot_files()
     try:
         run_all_tests()
     finally:

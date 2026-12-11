@@ -638,6 +638,8 @@ class ProjectManager:
         chunks = self.load_chunks()
         if 0 <= index < len(chunks):
             chunk = chunks[index]
+            content_changed = any(key in data and data[key] != chunk.get(key)
+                                  for key in ("text", "instruct", "speaker"))
             # CLAUDE CODE: "Speaker is fine" was said about this speaker and text.
             if any(key in data and data[key] != chunk.get(key) for key in ("speaker", "text")):
                 chunk.pop("speaker_ok", None)
@@ -653,9 +655,8 @@ class ProjectManager:
                 else:
                     chunk.pop("pause_after", None)
 
-            # If text/instruct/speaker changed, reset status (but keep old audio until regen)
-            if "text" in data or "instruct" in data or "speaker" in data:
-                chunk["status"] = "pending"
+            if content_changed:
+                chunk["status"] = self._status_after_edit(chunk)
 
             self.save_chunks(chunks)
             return chunk
@@ -705,6 +706,20 @@ class ProjectManager:
             "engine": engine,
         }
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    def _status_after_edit(self, chunk):
+        """CLAUDE CODE: Status of a line whose text, instruct or speaker was just edited:
+        "pending", unless its clip was rendered from exactly this content (the edit was
+        undone); then the clip's own status: "error" while its clip check failed and was
+        not accepted, else "done". The old audio stays until the line is re-rendered."""
+        path = chunk.get("audio_path")
+        if (not path or not chunk.get("render_sig")
+                or not os.path.exists(os.path.join(self.root_dir, path))
+                or chunk["render_sig"] != self.render_signature(
+                    chunk, self._load_voice_config(), self._load_tts_config())):
+            return "pending"
+        check = chunk.get("check") or {}
+        return "error" if check.get("ok") is False and not check.get("accepted") else "done"
 
     def refresh_stale(self):
         """Mark done chunks whose clip no longer matches their current text,
