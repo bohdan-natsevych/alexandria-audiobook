@@ -276,15 +276,10 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
                        previous_source=None):
     context_parts = []
 
-    if chunk_num == 1:
-        context_parts.append("(Beginning of text)")
-    elif chunk_num == total_chunks:
-        context_parts.append("(End of text)")
-    else:
-        context_parts.append(f"(Part {chunk_num} of {total_chunks})")
-
     # CLAUDE CODE: The guide is built from the whole book before the first chunk,
-    # so this chunk knows who unnamed references ("девочка") really are.
+    # so this chunk knows who unnamed references ("девочка") really are. It comes
+    # first because it is the same for every chunk: the LLM server reuses the work
+    # on a prompt's start that the previous request had (llama.cpp prompt cache).
     if character_guide:
         from character_guide import format_guide_for_chunk
         guide_text = format_guide_for_chunk(character_guide)
@@ -293,6 +288,13 @@ def _build_user_prompt(usr_template, chunk, chunk_num, total_chunks, previous_en
                 "CHARACTER GUIDE (built from the whole book). Use these labels as \"speaker\"; "
                 "\"also called\" lists other ways the text refers to that person:\n" + guide_text
             )
+
+    if chunk_num == 1:
+        context_parts.append("(Beginning of text)")
+    elif chunk_num == total_chunks:
+        context_parts.append("(End of text)")
+    else:
+        context_parts.append(f"(Part {chunk_num} of {total_chunks})")
 
     if previous_entries:
         # Build character roster for name consistency across chunks

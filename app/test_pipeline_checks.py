@@ -416,6 +416,13 @@ class ScriptGenerationTests(unittest.TestCase):
         self.assertIn("SOURCE TEXT JUST BEFORE THIS PART", prompts[0])
         self.assertIn("Earlier dialogue line.", prompts[0].split("SOURCE TEXT:")[0])
 
+    def test_prompts_of_all_chunks_start_with_the_same_guide(self):
+        # The LLM server reuses the work on the start that a prompt shares with the previous one.
+        guide = [{"label": "КЕННЕТ", "gender": "male", "also_called": ["Кеннет"], "about": "captain"}]
+        prompts = [generate_script._build_user_prompt(generate_script.DEFAULT_USER_PROMPT, f"Text {n}.", n, 3,
+                                                      _entries("Before."), guide) for n in (1, 2, 3)]
+        self.assertIn("- КЕННЕТ (male); also called: Кеннет — captain", os.path.commonprefix(prompts))
+
     def test_rejected_chunk_is_retried_in_halves(self):
         chunk = "\n\n".join(f"Paragraph {i} has several words in it." for i in range(4))
 
