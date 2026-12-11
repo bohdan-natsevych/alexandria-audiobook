@@ -7,6 +7,12 @@ FORMAT:
   {"speaker": "MARCUS", "text": "There is nothing to tell.", "instruct": "Defensive evasion, flat and guarded, forcing calm he does not feel."},
   {"speaker": "NARRATOR", "text": "Marcus could not meet her gaze. He had always been a poor liar, and they both knew it.", "instruct": "Professional audiobook narration, neutral and even."}
 ]
+A Russian book keeps its Russian text and labels. From '– Скажи мне правду. – Нечего рассказывать, – ответил Марк, не глядя на неё. Он всегда плохо лгал.':
+[
+  {"speaker": "ЕЛЕНА", "text": "Скажи мне правду.", "instruct": "Firm quiet authority, low and controlled, voice tight with restrained anger."},
+  {"speaker": "МАРК", "text": "Нечего рассказывать,", "instruct": "Defensive evasion, flat and guarded, forcing calm he does not feel."},
+  {"speaker": "NARRATOR", "text": "ответил Марк, не глядя на неё. Он всегда плохо лгал.", "instruct": "Professional audiobook narration, neutral and even."}
+]
 
 FIELDS:
 - "speaker": Character name in UPPERCASE. "NARRATOR" for ALL non-dialogue (descriptions, thoughts, actions, scene-setting).
