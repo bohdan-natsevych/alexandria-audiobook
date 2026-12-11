@@ -2321,6 +2321,9 @@
         // call loadChunks() every 2 s, so a re-arming setTimeout per call piled up chains
         // of /api/chunks requests that starved the render thread.
         let chunkPollTimer = null;
+        // CLAUDE CODE: ETag of the list in cachedChunks; a poll sends it and gets 304
+        // while no line, voice or setting changed.
+        let chunksEtag = null;
         function scheduleChunkPoll() {
             if (chunkPollTimer) return;
             chunkPollTimer = setTimeout(() => { chunkPollTimer = null; loadChunks(false); }, 2000);
@@ -2336,10 +2339,22 @@
             }
 
             try {
-                const chunks = await API.get('/api/chunks');
+                const res = await fetch('/api/chunks', {
+                    cache: 'no-store',
+                    headers: !forceFullRedraw && chunksEtag ? { 'If-None-Match': chunksEtag } : {},
+                });
+                if (res.status === 304) {
+                    if (chunkPollNeeded(cachedChunks)) scheduleChunkPoll();
+                    return;
+                }
+                await API._handleError(res);
+                const chunks = await res.json();
+                const etag = res.headers.get('ETag');
+                chunksEtag = null;
                 if (chunks.length === 0) {
                     tbody.innerHTML = '<tr><td colspan="6" class="text-center">No chunks found. Please generate script first.</td></tr>';
                     cachedChunks = [];
+                    chunksEtag = etag;
                     reviewNavRefresh();
                     return;
                 }
@@ -2360,6 +2375,7 @@
                     const prevByUid = new Map(cachedChunks.map(c => [c.uid, c]));
                     chunks.forEach(chunk => updateChunkRow(chunk, prevByUid.get(chunk.uid)));
                     cachedChunks = chunks;
+                    chunksEtag = etag;
                     refreshRegenSpeakerOptions(chunks);
                     reviewNavRefresh();
 
@@ -2426,6 +2442,7 @@
                 }
 
                 cachedChunks = chunks;
+                chunksEtag = etag;
                 refreshRegenSpeakerOptions(chunks);
                 reviewNavRefresh();
                 if (redrawn) loadSpeakerChecks();
@@ -2923,7 +2940,7 @@
 
                     try {
                         await loadChunks(false);
-                        const updated = await API.get('/api/chunks');
+                        const updated = cachedChunks;
                         const stillGenerating = updated.filter(c =>
                             indices.includes(c.id) && c.status === 'generating'
                         );
@@ -3002,7 +3019,7 @@
 
                     try {
                         await loadChunks(false);
-                        const updated = await API.get('/api/chunks');
+                        const updated = cachedChunks;
                         const stillGenerating = updated.filter(c =>
                             indices.includes(c.id) && c.status === 'generating'
                         );

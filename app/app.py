@@ -4,9 +4,9 @@ import gc
 import json
 import shutil
 import logging
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Literal, Optional, Dict
@@ -1141,9 +1141,14 @@ async def get_audiobook():
 # --- Chunk Management Endpoints ---
 
 @app.get("/api/chunks")
-async def get_chunks():
+async def get_chunks(request: Request):
     # Lines whose clip no longer matches their text, voice or engine show as pending.
-    return project_manager.refresh_stale()
+    # CLAUDE CODE: The Editor polls this every 2 s during a render; a request whose
+    # If-None-Match is the current tag gets 304 without reading or sending the list.
+    etag = f'"{project_manager.chunks_tag()}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    return JSONResponse(project_manager.refresh_stale(), headers={"ETag": etag, "Cache-Control": "no-cache"})
 
 class ChunkRestoreRequest(BaseModel):
     chunk: dict

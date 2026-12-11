@@ -192,6 +192,10 @@ class ExportBlocked(Exception):
     """Some spoken chunks have no matching, decodable audio."""
 
 
+# CLAUDE CODE: Part of chunks_tag: code changes take effect only with a restart.
+_PROCESS_TAG = uuid.uuid4().hex
+
+
 class ProjectManager:
     def __init__(self, root_dir):
         self.root_dir = root_dir
@@ -717,10 +721,11 @@ class ProjectManager:
 
     # --- Render provenance ---------------------------------------------------
 
-    def render_signature(self, chunk, voice_config, tts_cfg):
+    def render_signature(self, chunk, voice_config, tts_cfg, file_stats=None):
         """Hash of everything that decides how a chunk's clip sounds: its text,
         instruct and canonical speaker, that speaker's voice settings and
-        reference files, and the engine that renders that voice type."""
+        reference files, and the engine that renders that voice type.
+        `file_stats` ({path: stat}) keeps the reference files' stats across calls."""
         canonical = self._resolve_alias(chunk.get("speaker", ""), voice_config)
         voice = voice_config.get(canonical, {})
         voice_type = voice.get("type", "custom")
@@ -745,11 +750,17 @@ class ProjectManager:
             path = voice.get(key)
             if path:
                 full = path if os.path.isabs(path) else os.path.join(self.root_dir, path)
-                try:
-                    st = os.stat(full)
-                    files[key] = [st.st_mtime_ns, st.st_size]
-                except OSError:
-                    files[key] = None
+                if file_stats is None or full not in file_stats:
+                    try:
+                        st = os.stat(full)
+                        stat = [st.st_mtime_ns, st.st_size]
+                    except OSError:
+                        stat = None
+                    if file_stats is None:
+                        files[key] = stat
+                        continue
+                    file_stats[full] = stat
+                files[key] = file_stats[full]
         payload = {
             "text": chunk.get("text", ""),
             "instruct": chunk.get("instruct", ""),
@@ -782,17 +793,47 @@ class ProjectManager:
             return self.load_chunks()
         voice_config = self._load_voice_config()
         tts_cfg = self._load_tts_config()
+        file_stats = {}
         with self._chunks_lock:
             chunks = self._read_chunks()
             changed = False
             for chunk in chunks:
                 if chunk.get("status") == "done" and \
-                        chunk.get("render_sig") != self.render_signature(chunk, voice_config, tts_cfg):
+                        chunk.get("render_sig") != self.render_signature(chunk, voice_config, tts_cfg, file_stats):
                     chunk["status"] = "pending"
                     changed = True
             if changed:
                 atomic_json_write(chunks, self.chunks_path)
             return chunks
+
+    def chunks_tag(self):
+        """CLAUDE CODE: Tag of everything refresh_stale's result depends on: this process's
+        code, chunks.json, the voice settings and every voice's reference files, the TTS
+        config and the approved pronunciations, from their file stats. Taken before
+        refresh_stale, an equal tag later means an equal result; a file changed in
+        between gives the next call another tag."""
+        import ru_stress
+
+        def stat(path):
+            try:
+                st = os.stat(path)
+                return [st.st_mtime_ns, st.st_size, st.st_ino]
+            except OSError:
+                return None
+
+        stats = [stat(self.voice_config_path)]
+        try:
+            voice_config = self._load_voice_config()
+        except (OSError, ValueError):
+            voice_config = {}
+        for voice in voice_config.values() if isinstance(voice_config, dict) else ():
+            for key in ("ref_audio", "adapter_path"):
+                path = voice.get(key) if isinstance(voice, dict) else None
+                if path:
+                    stats.append(stat(path if os.path.isabs(path) else os.path.join(self.root_dir, path)))
+        stats += [stat(p) for p in (self.chunks_path, self.config_path, ru_stress.PRONUNCIATIONS_PATH)]
+        payload = json.dumps([_PROCESS_TAG, stats])
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def _store_clip(self, temp_path, uid, speaker):
         """Move a rendered WAV into voicelines/ under the chunk's uid; returns its relative path.

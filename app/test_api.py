@@ -641,6 +641,28 @@ def test_update_chunk():
         raise TestFailure(f"Line 0 is {restored.get('status')!r} after its edit was undone, was 'done'")
 
 
+def test_get_chunks_not_modified():
+    """CLAUDE CODE: A poll that sends the list's ETag gets 304 until the list changes."""
+    if not shared.get("has_chunks"):
+        raise TestFailure("SKIP: no chunks available")
+    r = get("/api/chunks")
+    assert_status(r, 200)
+    etag = r.headers.get("ETag")
+    if not etag:
+        raise TestFailure("GET /api/chunks sent no ETag")
+    original_pause = r.json()[0].get("pause_after")
+    assert_status(get("/api/chunks", headers={"If-None-Match": etag}), 304)
+
+    assert_status(post("/api/chunks/0", json={"pause_after": 1234}), 200)
+    try:
+        r = get("/api/chunks", headers={"If-None-Match": etag})
+        assert_status(r, 200)
+        if r.json()[0].get("pause_after") != 1234 or r.headers.get("ETag") == etag:
+            raise TestFailure("A changed line did not give a new list and ETag")
+    finally:
+        post("/api/chunks/0", json={"pause_after": original_pause})
+
+
 def test_update_chunk_pause_after():
     """Setting pause_after on a chunk persists and does not reset status."""
     if not shared.get("has_chunks"):
@@ -1482,6 +1504,7 @@ def run_all_tests():
     section("Chunks")
     run_test("get_chunks", test_get_chunks)
     run_test("update_chunk", test_update_chunk)
+    run_test("get_chunks_not_modified", test_get_chunks_not_modified)
     run_test("update_chunk_pause_after", test_update_chunk_pause_after)
     run_test("update_chunk_pause_after_zero", test_update_chunk_pause_after_zero)
     run_test("update_chunk_pause_after_negative", test_update_chunk_pause_after_negative)

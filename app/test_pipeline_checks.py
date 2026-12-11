@@ -1982,6 +1982,37 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.pm.relabel_speaker(old, new)
 
+    def test_chunks_tag_changes_with_each_input_of_the_chunk_list(self):
+        ref = os.path.join(self.root, "ref.wav")
+        with open(ref, "wb") as f:
+            f.write(b"x")
+        voices_path = os.path.join(self.root, "voice_config.json")
+        with open(voices_path, "w", encoding="utf-8") as f:
+            json.dump({"NARRATOR": {"type": "clone", "ref_audio": "ref.wav"},
+                       "A": {"type": "clone", "ref_audio": "ref.wav"}}, f)
+        self.pm.load_chunks()
+        self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+        # A refresh reads a reference file's stat once, however many lines use it.
+        with mock.patch("os.stat", wraps=os.stat) as stat:
+            self.assertEqual([c["status"] for c in self.pm.refresh_stale()], ["done"] * 3)
+        self.assertEqual(sum(call.args[0] == ref for call in stat.call_args_list), 1)
+
+        tags = [self.pm.chunks_tag()]
+        self.assertEqual(self.pm.chunks_tag(), tags[0])
+
+        def write(path, data):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+
+        for change in (lambda: self.pm.update_chunk(0, {"text": "Changed."}),
+                       lambda: os.utime(ref, ns=(10 ** 18, 10 ** 18)),
+                       lambda: write(voices_path, {"A": {"type": "clone", "ref_audio": "ref.wav", "seed": 1}}),
+                       lambda: write(os.environ["ALEXANDRIA_CONFIG_PATH"],
+                                     {"tts": {"mode": "local", "language": "Russian"}})):
+            change()
+            tags.append(self.pm.chunks_tag())
+        self.assertEqual(len(set(tags)), len(tags))
+
     def test_single_speaker_script_gets_no_speaker_checks(self):
         book = os.path.join(self.root, "book.txt")
         with open(book, "w", encoding="utf-8") as f:
