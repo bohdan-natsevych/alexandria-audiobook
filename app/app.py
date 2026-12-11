@@ -279,6 +279,9 @@ class TTSConfig(BaseModel):
     # stable traits, the line's instruct only, or none (reference clip only). Switch it to A/B the delivery.
     clone_instruct_mode: Literal["line_and_traits", "line_only", "reference_only"] = "line_only"
     max_chunk_chars: int = Field(default=500, ge=50, le=2000)  # longest chunk sent to TTS; applies when chunks are rebuilt from the script
+    # CLAUDE CODE: The Drama 3 server's characters per generation pass (its text_chunk_size); chunks are
+    # built so each line's input, direction included, fits one pass. Applies when chunks are rebuilt.
+    drama3_max_input_chars: int = Field(default=300, ge=50, le=2000)
     max_new_tokens: int = Field(default=2048, ge=256, le=8192)  # Qwen codec tokens per line (~12.5 per second of audio)
     # CLAUDE CODE: Whisper (on the CPU) checks that each rendered line is spoken to its end. Lines that end
     # early are re-rendered after the others, up to check_retry_passes times (the last time in two halves).

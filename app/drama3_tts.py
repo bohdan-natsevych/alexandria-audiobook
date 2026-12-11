@@ -15,6 +15,11 @@ DEFAULT_MODEL = "drama-3"
 # CLAUDE CODE: Fish Audio recommends 10-30 s of reference audio.
 MAX_REF_SECONDS = 30.0
 REQUEST_TIMEOUT_SECONDS = 1800
+# CLAUDE CODE: Characters of input the server renders in one generation pass (its
+# text_chunk_size request option; the notebook's start_tts() sets 300). Longer input is
+# rendered in several passes: in example1.txt, lines over 350 characters failed their
+# clip check 8-11% of the time, against about 2% up to 300.
+DEFAULT_MAX_INPUT_CHARS = 300
 
 # CLAUDE CODE: The server runs one request per model at a time and answers a
 # waiting request with HTTP 503 after its busy timeout, so every client in the

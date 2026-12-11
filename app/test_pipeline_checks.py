@@ -1840,6 +1840,29 @@ class ProjectTests(unittest.TestCase):
         paths = [c["audio_path"] for c in self.pm.load_chunks()]
         self.assertEqual(len(set(paths)), 4)
 
+    def test_drama3_lines_are_built_to_fit_one_generation_pass(self):
+        sentence = "Это довольно длинное предложение для проверки. "
+        with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
+            json.dump({"tts": {"mode": "local", "language": "Russian", "russian_clone_engine": "drama3",
+                               "clone_instruct_mode": "line_and_traits", "drama3_max_input_chars": 200}}, f)
+        with open(os.path.join(self.root, "voice_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"A": {"type": "clone", "character_style": "Male, about 40, low-pitched."},
+                       "Q": {"type": "custom"}}, f)
+        with open(self.pm.script_path, "w", encoding="utf-8") as f:
+            json.dump([{"speaker": "A", "text": sentence * 8, "instruct": "Calm, tired."},
+                       {"speaker": "A", "text": sentence, "instruct": "Calm, tired."},
+                       {"speaker": "Q", "text": sentence * 8, "instruct": "Calm."}], f)
+        chunks = self.pm.load_chunks()
+        voices = self.pm._load_voice_config()
+        a_chunks = [c for c in chunks if c["speaker"] == "A"]
+        self.assertGreater(len(a_chunks), 2)
+        for c in a_chunks:
+            sent = drama3_tts.compose_input(c["text"], c["instruct"], voices["A"]["character_style"])
+            self.assertLessEqual(len(sent), 200)
+        # Voices Drama 3 does not render keep the general limit (max_chunk_chars, 500).
+        self.assertEqual([c["text"] for c in chunks if c["speaker"] == "Q"], [(sentence * 8).strip()])
+        self.assertEqual(" ".join(c["text"] for c in a_chunks), (sentence * 9).strip())
+
     def test_max_chunk_chars_comes_from_config(self):
         with open(os.environ["ALEXANDRIA_CONFIG_PATH"], "w", encoding="utf-8") as f:
             json.dump({"tts": {"mode": "local", "max_chunk_chars": 60}}, f)
@@ -2007,6 +2030,7 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.pm = project.ProjectManager(self.root)
         self.pm.engine = _RecordingEngine()
         self.bad_checks_left = 0   # checks of line 2 that fail before it passes
+        self.same_heard = False    # every failed check of line 2 hears the same words
         self.wholes = []           # the `whole` flag of every check
         self.pm.clip_checker = clip_check.ClipChecker(self.pm._apply_check_result, check_fn=self._check)
         self.pm.load_chunks()
@@ -2019,7 +2043,9 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.wholes.append(whole)
         if text == self.LINES[1] and self.bad_checks_left:
             self.bad_checks_left -= 1
-            return False, "Second line ends early.", "ends early"
+            # Each take of a line is heard differently, unless same_heard is set.
+            heard = "Second line ends early." if self.same_heard else f"Second line ends {'early ' * len(self.wholes)}"
+            return False, heard, "ends early"
         return True, text, ""
 
     def _render(self):
@@ -2055,6 +2081,17 @@ class ClipCheckRenderTests(unittest.TestCase):
         chunks = self.pm.load_chunks()
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
+
+    def test_line_heard_the_same_way_twice_is_not_rendered_again(self):
+        self.bad_checks_left, self.same_heard = 4, True
+        logs = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = self.pm.render_with_checks(
+                [0, 1, 2], lambda idx: self.pm.generate_chunks_batch(idx, -1, 3), 3, log=logs.append)
+        # The first retry heard what the first take did: no second retry, no halves.
+        self.assertEqual([texts for texts, _ in self.pm.engine.calls], [self.LINES, [self.LINES[1]]])
+        self.assertEqual(result["check_failed"], [1])
+        self.assertTrue(any("failed twice with the same transcript" in line and "rows 1" in line for line in logs))
 
     def test_retry_follows_the_line_when_a_row_is_deleted_during_the_render(self):
         self.bad_checks_left = 1

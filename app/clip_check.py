@@ -64,6 +64,11 @@ def _ratio(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+def heard_words(heard):
+    """A transcript as normalized words, for comparing two takes of a line."""
+    return _words(heard or "")
+
+
 def needs_check(text):
     return len(_words(text)) >= MIN_WORDS
 

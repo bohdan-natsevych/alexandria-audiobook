@@ -29,6 +29,8 @@ from tts import (
 from pydub import AudioSegment
 
 MAX_CHUNK_CHARS = 500
+# CLAUDE CODE: Shortest chunk text limit, however much an engine adds to the text.
+MIN_CHUNK_CHARS = 50
 # CLAUDE CODE: Default silence after the chunk before a scene break; config tts.pause_scene_break_ms.
 SCENE_BREAK_PAUSE_MS = 1500
 # CLAUDE CODE: Silence between the two halves of a line rendered in halves (last clip check retry).
@@ -124,10 +126,12 @@ def _make_chunk(speaker, text, instruct, pause_after=None):
     return chunk
 
 
-def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS):
+def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS, text_limit=None):
     """Group consecutive entries by same speaker into chunks up to max_chars.
 
-    An entry longer than max_chars is split at sentence or clause boundaries.
+    `text_limit(speaker, instruct)`, when given, caps a chunk's text further (at
+    least MIN_CHUNK_CHARS): what the TTS input allows beside what the engine adds.
+    An entry longer than its limit is split at sentence or clause boundaries.
     A scene break record ends the current chunk and sets scene_break_after on
     it; a heading record becomes its own chunk with "heading": true. Text is
     never merged across either.
@@ -157,14 +161,15 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS):
 
         speaker = get_speaker(entry)
         instruct = entry.get("instruct", "")
-        pieces = split_long_text(entry.get("text", ""), max_chars) or [""]
+        limit = max_chars if text_limit is None else max(MIN_CHUNK_CHARS, min(max_chars, text_limit(speaker, instruct)))
+        pieces = split_long_text(entry.get("text", ""), limit) or [""]
         for n, text in enumerate(pieces):
             # Only the last piece of an entry carries the entry's pause_after.
             pause_after = entry.get("pause_after") if n == len(pieces) - 1 else None
             # Don't merge structural text (titles, chapter headings, dedications)
             if (current is not None and speaker == current["speaker"] and instruct == current["instruct"]
                     and not _is_structural_text(current["text"]) and not _is_structural_text(text)
-                    and len(current["text"]) + 1 + len(text) <= max_chars):
+                    and len(current["text"]) + 1 + len(text) <= limit):
                 current["text"] = current["text"] + " " + text
                 # Last merged entry's pause_after wins
                 if pause_after is not None:
@@ -518,8 +523,10 @@ class ProjectManager:
                 print(f"WARNING: annotated_script.json is also corrupted ({e}). Starting with empty chunks.")
                 return []
 
-            max_chars = int(self._load_tts_config().get("max_chunk_chars", MAX_CHUNK_CHARS))
-            chunks = group_into_chunks(script, max_chars=max(50, max_chars))
+            tts_cfg = self._load_tts_config()
+            max_chars = int(tts_cfg.get("max_chunk_chars", MAX_CHUNK_CHARS))
+            chunks = group_into_chunks(script, max_chars=max(MIN_CHUNK_CHARS, max_chars),
+                                       text_limit=self._chunk_text_limit(tts_cfg))
 
             # Initialize chunk status
             for i, chunk in enumerate(chunks):
@@ -532,6 +539,28 @@ class ProjectManager:
             return chunks
 
         return []
+
+    def _chunk_text_limit(self, tts_cfg):
+        """CLAUDE CODE: text_limit for group_into_chunks when Drama 3 renders clone voices:
+        the longest text whose Drama 3 input (drama3_tts.compose_input: the line's direction,
+        and the voice's traits under line_and_traits) fits tts.drama3_max_input_chars, so each
+        line is one generation pass. Speakers without a voice yet count as clone voices
+        (persona voices are). None for other engines."""
+        if clone_engine_name(tts_cfg) != "drama3":
+            return None
+        limit = int(tts_cfg.get("drama3_max_input_chars", drama3_tts.DEFAULT_MAX_INPUT_CHARS))
+        mode = tts_cfg.get("clone_instruct_mode", DEFAULT_CLONE_INSTRUCT_MODE)
+        voice_config = self._load_voice_config()
+
+        def text_limit(speaker, instruct):
+            voice = voice_config.get(self._resolve_alias(speaker, voice_config), {})
+            if voice.get("type", "clone") != "clone":
+                return MAX_CHUNK_CHARS * 100
+            direction = "" if mode == "reference_only" else instruct
+            traits = (voice.get("character_style") or voice.get("default_style") or "") \
+                if mode == "line_and_traits" else ""
+            return limit - len(drama3_tts.compose_input("", direction, traits))
+        return text_limit
 
     def _resolve_alias(self, speaker, voice_config):
         """Resolve speaker aliases by following `alias_of` chain in voice_config.
@@ -1504,14 +1533,31 @@ class ProjectManager:
         if not self._checks_enabled():
             return results
         passes = max(0, int(self._load_tts_config().get("check_retry_passes", 3)))
+        # CLAUDE CODE: {uid: words heard} of each failed line's last take, and the lines no
+        # longer rendered: a take that fails with the same transcript as the one before
+        # fails that way with any seed (often Whisper mishearing a name), so the user decides.
+        last_heard, stopped = {}, set()
         for n in range(1, passes + 2):
             log("Waiting for clip checks...")
             if not self._wait_for_checks(cancel_check):
                 log("[CANCEL] Clip checks stopped; unchecked lines stay done")
                 break
-            failed = [c["id"] for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
-            results["check_failed"] = failed
-            if not failed or n > passes or (cancel_check and cancel_check()):
+            failed_chunks = [c for c in self.load_chunks() if c["uid"] in uids and check_failed(c)]
+            results["check_failed"] = [c["id"] for c in failed_chunks]
+            if not failed_chunks or n > passes or (cancel_check and cancel_check()):
+                break
+            repeated = []
+            for c in failed_chunks:
+                heard = clip_check.heard_words((c.get("check") or {}).get("heard", ""))
+                if c["uid"] not in stopped and last_heard.get(c["uid"]) == heard:
+                    stopped.add(c["uid"])
+                    repeated.append(c["id"])
+                last_heard[c["uid"]] = heard
+            if repeated:
+                log(f"Clip check: {len(repeated)} line(s) failed twice with the same transcript and are not "
+                    f"rendered again (review them in the Editor): rows {', '.join(map(str, repeated))}")
+            failed = [c["id"] for c in failed_chunks if c["uid"] not in stopped]
+            if not failed:
                 break
             halves = n == passes
             log(f"Clip check retry {n}/{passes}: {len(failed)} line(s) fail the clip check"
