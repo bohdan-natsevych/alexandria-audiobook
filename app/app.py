@@ -287,6 +287,10 @@ class TTSConfig(BaseModel):
     # early are re-rendered after the others, up to check_retry_passes times (the last time in two halves).
     check_clips: bool = True
     check_retry_passes: int = Field(default=3, ge=0, le=10)
+    # CLAUDE CODE: CPU threads for the checks (0 = PyTorch's default, one per physical core). Fewer leave
+    # the CPU to a TTS server that keeps part of its model in RAM. PyTorch also applies it to threads
+    # started later, so it limits local TTS running on the CPU too.
+    check_threads: int = Field(default=0, ge=0, le=64)
     batch_group_by_type: bool = True  # group chunks by voice type: one model call per voice instead of per mixed batch
     pause_between_speakers_ms: int = 500  # silence (ms) between different speakers during merge
     pause_same_speaker_ms: int = 250  # silence (ms) when same speaker continues during merge

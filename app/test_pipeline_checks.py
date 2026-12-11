@@ -2147,6 +2147,16 @@ class ClipCheckRenderTests(unittest.TestCase):
         self.assertEqual([c["status"] for c in chunks], ["done"] * 3)
         self.assertEqual(len({c["clip_version"] for c in chunks}), 3)
 
+    def test_checks_run_on_the_configured_cpu_threads(self):
+        for threads, expected in ((0, []), (2, [2, 2, 2])):
+            self._config(check_clips=True, check_threads=threads)
+            self.pm.load_chunks()
+            with mock.patch.object(ref_check, "set_cpu_threads") as set_threads:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.pm.generate_chunks_batch([0, 1, 2], -1, 3)
+                    self.pm.clip_checker.wait()
+            self.assertEqual([c.args[0] for c in set_threads.call_args_list], expected)
+
     def test_line_heard_the_same_way_twice_is_not_rendered_again(self):
         self.bad_checks_left, self.same_heard = 4, True
         logs = []

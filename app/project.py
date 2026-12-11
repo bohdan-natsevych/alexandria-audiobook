@@ -272,9 +272,10 @@ class ProjectManager:
         # CLAUDE CODE: Drama 3's failures (skipped words, repeats, drawn-out
         # sounds) usually keep the line's ending, so its clips are heard whole.
         whole = clone_engine_name(tts_cfg) == "drama3"
+        threads = int(tts_cfg.get("check_threads") or 0)
         for uid, audio_path, render_sig, text, clip_version in jobs:
             self.clip_checker.submit({"uid": uid, "audio_path": audio_path, "render_sig": render_sig,
-                                      "clip_version": clip_version,
+                                      "clip_version": clip_version, "threads": threads,
                                       "text": text, "language": language, "whole": whole,
                                       "path": os.path.join(self.root_dir, audio_path)})
 

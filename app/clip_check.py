@@ -275,7 +275,8 @@ def check_clip(path, text, language, whole=False):
 class ClipChecker:
     """Checks submitted clips one at a time on a background thread.
 
-    A job is a dict with "path", "text", "language" and "whole" (see check_clip)
+    A job is a dict with "path", "text", "language" and "whole" (see check_clip),
+    optionally "threads" (ref_check.set_cpu_threads; 0 or missing leaves PyTorch's setting),
     plus any keys the caller needs back; on_result(job, ok, heard, error, reason)
     receives each result, with error set (and ok None) when the check itself
     could not run.
@@ -302,6 +303,8 @@ class ClipChecker:
             job = self._queue.get()
             try:
                 try:
+                    if job.get("threads"):
+                        ref_check.set_cpu_threads(job["threads"])
                     ok, heard, reason = self._check_fn(job["path"], job["text"], job["language"],
                                                        job.get("whole", False))
                     error = None

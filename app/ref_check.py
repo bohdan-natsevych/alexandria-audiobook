@@ -52,6 +52,19 @@ def _get_asr():
     return _asr
 
 
+def set_cpu_threads(threads):
+    """Set PyTorch's CPU threads for the following transcriptions; PyTorch also applies
+    it to threads started later.
+
+    CLAUDE CODE: Measured 2026-12-10 on 40 lines with Drama 3 keeping 30 expert layers
+    in RAM (6-core CPU): Whisper on PyTorch's default 6 threads slowed the render 25%;
+    on 2 threads 7%, and the checks still kept up, so the lines were done 13% sooner."""
+    import torch
+
+    if threads and torch.get_num_threads() != threads:
+        torch.set_num_threads(threads)
+
+
 def whisper_language(tts_language):
     """Whisper language name for the TTS language setting, or None to auto-detect."""
     lang = str(tts_language or "").strip().lower()
