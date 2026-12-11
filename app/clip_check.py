@@ -76,7 +76,11 @@ def ending_heard(expected, heard, language=None):
     run of the last heard words. `language` (a Whisper language name) spells out
     the line's numbers the way Whisper writes them.
     """
-    exp, got = _words(expected, language), _words(heard, language)
+    return _ending_heard(_words(expected, language), _words(heard, language))
+
+
+def _ending_heard(exp, got):
+    """ending_heard for normalized word lists."""
     if not exp:
         return True
     if not got:
@@ -97,7 +101,7 @@ def _resplit(exp, got):
     """`got` with every stretch that differs from its stretch of `exp` only in word
     boundaries (RESPLIT_LETTERS) replaced by the line's words."""
     out = []
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in _alignment(exp, got):
         if op == "replace":
             line, heard = "".join(exp[i1:i2]), "".join(got[j1:j2])
             same = sum(block.size for block in
@@ -109,10 +113,15 @@ def _resplit(exp, got):
     return out
 
 
-def _coverage(exp, got):
-    """Share of the words `exp` that are heard in `got` (fuzzy per word, in order)."""
+def _alignment(exp, got):
+    """Word alignment of the line `exp` and the transcript `got` (difflib opcodes)."""
+    return difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes()
+
+
+def _coverage(exp, got, ops):
+    """Share of the words `exp` that are heard in `got` (fuzzy per word, in order); ops = _alignment."""
     matched = 0
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in ops:
         if op == "equal":
             matched += i2 - i1
         elif op == "replace":
@@ -121,7 +130,7 @@ def _coverage(exp, got):
     return matched / len(exp)
 
 
-def _inserted_runs(exp, got):
+def _inserted_runs(exp, got, ops):
     """Stretches of heard words that stand for no word of the line:
     [(unmatched heard words, how many of them are insertions, inside the line)].
 
@@ -130,7 +139,7 @@ def _inserted_runs(exp, got):
     unmatched heard words count as substitutes for them, not as insertions.
     """
     runs = []
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in ops:
         if op not in ("insert", "replace"):
             continue
         unmatched = [w for w in got[j1:j2] if not any(_ratio(w, e) >= LAST_WORD_MATCH for e in exp[i1:i2])]
@@ -140,12 +149,12 @@ def _inserted_runs(exp, got):
     return runs
 
 
-def _dropped_runs(exp, got):
+def _dropped_runs(exp, got, ops):
     """Runs of consecutive line words, before the line's end, that are not heard
     (no fuzzy match among the heard words of the same differing stretch, not even
     as one joined word) and are long enough to be a dropped phrase."""
     runs = []
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, exp, got, autojunk=False).get_opcodes():
+    for op, i1, i2, j1, j2 in ops:
         if op not in ("delete", "replace") or i2 >= len(exp):
             continue
         heard = got[j1:j2]
@@ -168,15 +177,16 @@ def whole_line_problem(expected, heard, seconds, language=None):
     exp, got = _words(expected, language), _words(heard, language)
     if not exp:
         return ""
-    if not ending_heard(expected, heard, language):
+    if not _ending_heard(exp, got):
         return "ends early"
     got = _resplit(exp, got)
-    if _coverage(exp, got) < WHOLE_MIN_COVERAGE or _dropped_runs(exp, got):
+    ops = _alignment(exp, got)
+    if _coverage(exp, got, ops) < WHOLE_MIN_COVERAGE or _dropped_runs(exp, got, ops):
         return "misses words"
     factor, extra = MAX_EXTRA_WORDS
     if len(got) > factor * len(exp) + extra:
         return "repeats words"
-    runs = _inserted_runs(exp, got)
+    runs = _inserted_runs(exp, got, ops)
     line_words = set(exp)
     if any(count >= REPEAT_RUN_WORDS and sum(w in line_words for w in words) * 2 >= len(words)
            for words, count, _ in runs):
