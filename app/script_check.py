@@ -217,7 +217,7 @@ _CLOSING_PUNCTUATION = ".,!?…:;»“”\"')>]+"
 NARRATOR_INSTRUCT = "Professional audiobook narration, neutral and even."
 
 
-def restore_missing_text(source_text, entries, narrator="NARRATOR"):
+def restore_missing_text(source_text, entries, narrator="NARRATOR", source_entries=None):
     """(entries, restored texts): `entries` with a narrator entry added for each run of
     source words that no entry has and that falls between two entries (or before the first
     or after the last).
@@ -227,8 +227,17 @@ def restore_missing_text(source_text, entries, narrator="NARRATOR"):
     counted in the totals of coverage_problems. Such a run is usually the author's words, so
     it is given to the narrator, with the instruct of the nearest narrator entry. A run whose
     words the reply has elsewhere (moved, not lost) is left alone.
+
+    With `source_entries` (the review, whose source_text is their texts joined by spaces)
+    a run goes back with the speaker and instruct of the entry it came from, cut where
+    that entry ends: the review drops whole short entries too, not only narration.
     """
     src, spans = words(source_text), word_spans(source_text)
+    src_owner = None
+    if source_entries is not None:
+        src_owner = [k for k, e in enumerate(source_entries) for _ in words(e.get("text", ""))]
+        if len(src_owner) != len(src):
+            src_owner = None
     lists = [words(e.get("text", "")) for e in entries]
     out = [w for ws in lists for w in ws]
     owner = [k for k, ws in enumerate(lists) for _ in ws]
@@ -241,14 +250,21 @@ def restore_missing_text(source_text, entries, narrator="NARRATOR"):
             continue
         if f" {' '.join(src[i1:i2])} " in added:
             continue
-        end = spans[i2 - 1][1]
-        while end < len(source_text) and source_text[end] in _CLOSING_PUNCTUATION:
-            end += 1
-        text = " ".join(strip_markup(source_text[spans[i1][0]:end]).split()).strip(_EDGE_MARKS)
         position = owner[j1] if j1 < len(out) else len(entries)
-        nearest = min(narrators, key=lambda k: (abs(k - position + 0.5), k), default=None)
-        instruct = entries[nearest].get("instruct") if nearest is not None else NARRATOR_INSTRUCT
-        before.setdefault(position, []).append({"speaker": narrator, "text": text, "instruct": instruct})
+        cuts = [i1] + [i for i in range(i1 + 1, i2) if src_owner and src_owner[i] != src_owner[i - 1]] + [i2]
+        for a, b in zip(cuts, cuts[1:]):
+            end = spans[b - 1][1]
+            while end < len(source_text) and source_text[end] in _CLOSING_PUNCTUATION:
+                end += 1
+            text = " ".join(strip_markup(source_text[spans[a][0]:end]).split()).strip(_EDGE_MARKS)
+            if src_owner:
+                original = source_entries[src_owner[a]]
+                speaker, instruct = original.get("speaker", narrator), original.get("instruct", NARRATOR_INSTRUCT)
+            else:
+                nearest = min(narrators, key=lambda k: (abs(k - position + 0.5), k), default=None)
+                speaker = narrator
+                instruct = entries[nearest].get("instruct") if nearest is not None else NARRATOR_INSTRUCT
+            before.setdefault(position, []).append({"speaker": speaker, "text": text, "instruct": instruct})
     if not before:
         return entries, []
     result = []

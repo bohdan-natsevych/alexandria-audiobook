@@ -630,6 +630,26 @@ class ReviewTests(unittest.TestCase):
         entries = _entries("a", "b", "c") + [structure_entry(SCENE_BREAK)] + _entries("d")
         self.assertEqual(review_script.plan_review_batches(entries, 2), [(0, 2), (2, 3), (4, 5)])
 
+    def test_entries_the_review_left_out_go_back_with_their_speaker(self):
+        narration = ("Ветер гнал по улицам пепел и обрывки знамён, а над крышами медленно поднимался дым. " * 6).strip()
+        batch = [{"speaker": "ВАЛЬДОР", "text": "– Где Ясарик?", "instruct": "Urgent."},
+                 {"speaker": "NARRATOR", "text": "– сразу спросил Вальдор. " + narration, "instruct": "Somber."},
+                 {"speaker": "ЗЕФОН", "text": "– Погиб.", "instruct": "Grim."}]
+        reply = [dict(batch[1], text="сразу спросил Вальдор. " + narration)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            entries = review_script.review_batch(
+                FakeClient(lambda messages: (json.dumps(reply, ensure_ascii=False), "stop")), "m", batch, 1, 1)
+        self.assertEqual([(e["speaker"], e["text"], e["instruct"]) for e in entries], [
+            ("ВАЛЬДОР", "Где Ясарик?", "Urgent."), ("NARRATOR", reply[0]["text"], "Somber."),
+            ("ЗЕФОН", "Погиб.", "Grim.")])
+        self.assertIn("restored 2 passage(s)", out.getvalue())
+        # A run that spans two entries is cut where the first one ends.
+        source = [{"speaker": "А", "text": "Да.", "instruct": "a"}, {"speaker": "Б", "text": "Нет.", "instruct": "b"},
+                  batch[1]]
+        restored, _ = script_check.restore_missing_text(" ".join(e["text"] for e in source), reply,
+                                                        source_entries=source)
+        self.assertEqual([(e["speaker"], e["text"]) for e in restored[:2]], [("А", "Да."), ("Б", "Нет.")])
+
     def test_parallel_batches_are_spliced_in_order(self):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root)

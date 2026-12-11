@@ -11,7 +11,8 @@ from openai import OpenAI
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from book_structure import is_structure
 from generate_script import parse_script_reply
-from script_check import attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage, words
+from script_check import (attempt_messages, carry_field, coverage_problems, entry_problems, locate_passage,
+                          restore_missing_text, words)
 from utils import atomic_json_write, fix_mixed_script_speakers, is_gemini_model
 from character_guide import guide_label_fixes, guide_role_candidates, merge_name_forms
 from speaker_checks import check_lines, load_inputs, single_voice
@@ -19,7 +20,7 @@ from speaker_checks import check_lines, load_inputs, single_voice
 REVIEW_PROGRESS_PATH = os.path.join(os.path.dirname(__file__), "..", "review_progress.json")
 # Ranges of the script that the last review could not review, for a retry.
 REVIEW_FAILED_PATH = os.path.join(os.path.dirname(__file__), "..", "review_failed.json")
-REVIEW_FORMAT_VERSION = "review-v4"
+REVIEW_FORMAT_VERSION = "review-v5"
 SCRIPT_SOURCES_PATH = os.path.join(os.path.dirname(__file__), "..", "script_sources.json")
 GUIDE_PATH = os.path.join(os.path.dirname(__file__), "..", "character_guide.json")
 # CLAUDE CODE: Source text before the batch's own passage that the reviewer
@@ -197,6 +198,13 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
             if not problems:
                 if attempt > 0:
                     _say(f"  Batch {batch_num}: succeeded on retry {attempt + 1}")
+                # CLAUDE CODE: The check lets a reply lose up to 5% of the words, e.g. a short
+                # entry or attribution; it goes back as it was in the script.
+                entries, restored = restore_missing_text(" ".join(e.get("text", "") for e in batch_entries),
+                                                         entries, source_entries=batch_entries)
+                if restored:
+                    _say(f"  Batch {batch_num}: restored {len(restored)} passage(s) the reply left out: "
+                         + "; ".join(repr(t[:60]) for t in restored))
                 return entries
             rejected_reply = text
 
